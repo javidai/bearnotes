@@ -1,0 +1,16 @@
+data/
+*.db
+*.db-wal
+*.db-shm
+frontend/node_modules/
+frontend/dist/
+backend/dist/
+backend/bearnotes
+*.bak
+*.effbak
+*.btnbak
+*.livebak
+*.syncbak
+*.buildbak
+.git/
+.DS_Store
