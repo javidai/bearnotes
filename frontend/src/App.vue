@@ -35,12 +35,110 @@ const defaultQuickTemplates = [
   }
 ]
 
+const cloneTemplates = (list) => (Array.isArray(list) ? list.map(t => ({ ...t })) : [])
+
+const loadSavedBaseTemplates = () => {
+  const parsed = readStorageJSON('bn_base_quick_templates', null)
+  return Array.isArray(parsed) ? cloneTemplates(parsed) : cloneTemplates(defaultQuickTemplates)
+}
+
+const baseQuickTemplates = ref(loadSavedBaseTemplates())
+const tplScope = ref('quick') // 'quick' | 'base'
+const tplFormAlsoInBase = ref(false)
+
 const loadSavedQuickTemplates = () => {
   const parsed = readStorageJSON('bn_quick_templates', null)
-  return Array.isArray(parsed) ? parsed : defaultQuickTemplates.map(t => ({ ...t }))
+  return Array.isArray(parsed) ? cloneTemplates(parsed) : cloneTemplates(baseQuickTemplates.value)
 }
 
 const quickTemplates = ref(loadSavedQuickTemplates())
+
+let _tplSaving = false
+let _tplDirty = false
+const _tplSig = (qList, bList) => JSON.stringify({
+  q: Array.isArray(qList) ? qList : [],
+  b: Array.isArray(bList) ? bList : []
+})
+let _tplLastServerSig = ''
+
+const pushTemplatesToServer = async () => {
+  if (_tplSaving) {
+    _tplDirty = true
+    return
+  }
+  _tplSaving = true
+  _tplDirty = false
+  try {
+    const qSnap = cloneTemplates(quickTemplates.value)
+    const bSnap = cloneTemplates(baseQuickTemplates.value)
+    const sig = _tplSig(qSnap, bSnap)
+    await api('/api/templates', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quick: qSnap, base: bSnap })
+    })
+    _tplLastServerSig = sig
+  } catch (e) {
+    console.warn('Error sincronizando plantillas al servidor:', e)
+  } finally {
+    _tplSaving = false
+    if (_tplDirty) {
+      pushTemplatesToServer()
+    }
+  }
+}
+
+const pullTemplatesFromServer = async (force = false) => {
+  if (_tplSaving || _tplDirty) return
+  try {
+    const res = await api('/api/templates')
+    const remoteQuick = res?.has_quick && Array.isArray(res?.quick) ? cloneTemplates(res.quick) : null
+    const remoteBase = res?.has_base && Array.isArray(res?.base) ? cloneTemplates(res.base) : null
+
+    if (!remoteQuick && !remoteBase) {
+      if (force) await pushTemplatesToServer()
+      return
+    }
+
+    const nextBase = remoteBase !== null ? remoteBase : cloneTemplates(baseQuickTemplates.value)
+    const nextQuick = remoteQuick !== null ? remoteQuick : cloneTemplates(nextBase)
+    const remoteSig = _tplSig(nextQuick, nextBase)
+    const currentSig = _tplSig(quickTemplates.value, baseQuickTemplates.value)
+    if (!force && remoteSig === _tplLastServerSig && remoteSig === currentSig) return
+
+    _tplLastServerSig = remoteSig
+    if (remoteBase !== null) {
+      baseQuickTemplates.value = nextBase
+      writeStorageJSON('bn_base_quick_templates', nextBase)
+    }
+    if (remoteQuick !== null || remoteBase !== null) {
+      quickTemplates.value = nextQuick
+      writeStorageJSON('bn_quick_templates', nextQuick)
+    }
+  } catch (e) {
+    console.warn('Error obteniendo plantillas del servidor:', e)
+  }
+}
+
+const persistAllTemplates = () => {
+  try {
+    writeStorageJSON('bn_quick_templates', quickTemplates.value)
+    writeStorageJSON('bn_base_quick_templates', baseQuickTemplates.value)
+  } catch {}
+  pushTemplatesToServer()
+}
+
+watch([quickTemplates, baseQuickTemplates], () => {
+  const sig = _tplSig(quickTemplates.value, baseQuickTemplates.value)
+  try {
+    writeStorageJSON('bn_quick_templates', quickTemplates.value)
+    writeStorageJSON('bn_base_quick_templates', baseQuickTemplates.value)
+  } catch {}
+  if (sig !== _tplLastServerSig) {
+    pushTemplatesToServer()
+  }
+}, { deep: true })
+
 const showTemplateManager = ref(false)
 const editingTemplateId = ref('new')
 const quickTemplateIcons = ['📄', '🐳', '📝', '✅', '🚀', '🛠️', '📋', '🔒', '📌', '⚡', '🧪', '📦']
@@ -211,24 +309,45 @@ const onTemplateDragEnd = () => {
   cleanupTemplatePointer()
 }
 
-const saveQuickTemplatesStorage = () => {
+const saveQuickTemplatesStorage = () => { persistAllTemplates(); return
+// legado:
   writeStorageJSON('bn_quick_templates', quickTemplates.value)
 }
 
-const openNewTemplateForm = () => {
+const saveBaseTemplatesStorage = () => {
+  persistAllTemplates()
+}
+
+const activeTemplateList = computed(() => (tplScope.value === 'base' ? baseQuickTemplates.value : quickTemplates.value))
+
+const upsertIntoList = (targetRef, item, isNew, editId) => {
+  if (isNew) {
+    targetRef.value.push({ ...item })
+  } else {
+    const idx = targetRef.value.findIndex(t => t.id === editId)
+    if (idx !== -1) targetRef.value[idx] = { ...item }
+    else targetRef.value.push({ ...item })
+  }
+}
+
+const openNewTemplateForm = (scope = null) => {
+  if (scope === 'quick' || scope === 'base') tplScope.value = scope
   showTemplateManager.value = true
   editingTemplateId.value = 'new'
   tplFormIcon.value = '📄'
   tplFormLabel.value = ''
   tplFormStatus.value = 'todo'
   tplFormContent.value = '# Nueva plantilla\n\n- [ ] Tarea 1\n'
+  tplFormAlsoInBase.value = false
 }
 
-const openEditTemplateForm = (tpl) => {
-  const target = tpl || quickTemplates.value[0]
+const openEditTemplateForm = (tpl, scope = null) => {
+  if (scope === 'quick' || scope === 'base') tplScope.value = scope
+  const list = activeTemplateList.value
+  const target = tpl || list[0]
   showTemplateManager.value = true
   if (!target) {
-    openNewTemplateForm()
+    openNewTemplateForm(tplScope.value)
     return
   }
   editingTemplateId.value = target.id
@@ -236,36 +355,92 @@ const openEditTemplateForm = (tpl) => {
   tplFormLabel.value = target.label || ''
   tplFormStatus.value = target.status || 'todo'
   tplFormContent.value = target.content || ''
+  tplFormAlsoInBase.value = false
+}
+
+const tplEnterActive = ref(false)
+
+const submitTemplateWithEnter = () => {
+  tplEnterActive.value = true
+  saveQuickTemplateForm()
+  setTimeout(() => {
+    tplEnterActive.value = false
+  }, 180)
+}
+
+const showBaseInSidebar = ref(false)
+
+const toggleBaseInSidebar = () => {
+  showBaseInSidebar.value = !showBaseInSidebar.value
+}
+
+const SIDEBAR_SECTION_MAX_HEIGHTS = {
+  spaces: 210,
+  pages: 250,
+  tags: 200,
+  templates: 230
+}
+
+const getCollapsibleBodyStyle = (sectionKey) => {
+  const maxPx = SIDEBAR_SECTION_MAX_HEIGHTS[sectionKey] || 220
+  return {
+    maxHeight: `${maxPx}px`,
+    overflowY: 'auto',
+    overscrollBehavior: 'contain'
+  }
 }
 
 const saveQuickTemplateForm = () => {
   const label = (tplFormLabel.value || '').trim()
   if (!label) return
+  const isNew = editingTemplateId.value === 'new'
+  const baseId = isNew ? `tpl-${Date.now()}` : editingTemplateId.value
   const item = {
-    id: editingTemplateId.value === 'new' ? `tpl-${Date.now()}` : editingTemplateId.value,
+    id: baseId,
     icon: (tplFormIcon.value || '📄').trim() || '📄',
     label,
     status: tplFormStatus.value || 'todo',
     content: tplFormContent.value ?? ''
   }
-  if (editingTemplateId.value === 'new') {
-    quickTemplates.value.push(item)
+
+  const copyToOtherScope = Boolean(tplFormAlsoInBase.value)
+
+  if (tplScope.value === 'base') {
+    upsertIntoList(baseQuickTemplates, item, isNew, editingTemplateId.value)
+    saveBaseTemplatesStorage()
+    if (copyToOtherScope) {
+      const quickItem = { ...item, id: isNew ? `tpl-${Date.now()}-q` : item.id }
+      upsertIntoList(quickTemplates, quickItem, true, quickItem.id)
+      saveQuickTemplatesStorage()
+    }
   } else {
-    const idx = quickTemplates.value.findIndex(t => t.id === editingTemplateId.value)
-    if (idx !== -1) quickTemplates.value[idx] = item
-    else quickTemplates.value.push(item)
+    upsertIntoList(quickTemplates, item, isNew, editingTemplateId.value)
+    saveQuickTemplatesStorage()
+    if (copyToOtherScope) {
+      const existingBaseIdx = baseQuickTemplates.value.findIndex(b => b.id === item.id || b.label === item.label)
+      const baseItem = existingBaseIdx !== -1 ? { ...item, id: baseQuickTemplates.value[existingBaseIdx].id } : { ...item, id: isNew ? `base-${Date.now()}` : item.id }
+      if (existingBaseIdx !== -1) baseQuickTemplates.value[existingBaseIdx] = baseItem
+      else baseQuickTemplates.value.push(baseItem)
+      saveBaseTemplatesStorage()
+    }
   }
-  saveQuickTemplatesStorage()
+  tplFormAlsoInBase.value = false
   showTemplateManager.value = false
 }
 
-const deleteQuickTemplate = (tplId) => {
+const deleteQuickTemplate = (tplId, forceScope = null) => {
+  const scope = forceScope || tplScope.value || 'quick'
   const idToRemove = tplId || (editingTemplateId.value !== 'new' ? editingTemplateId.value : null)
   if (!idToRemove) return
-  quickTemplates.value = quickTemplates.value.filter(t => t.id !== idToRemove)
-  saveQuickTemplatesStorage()
-  if (editingTemplateId.value === idToRemove) {
-    openNewTemplateForm()
+  if (scope === 'base') {
+    baseQuickTemplates.value = [...baseQuickTemplates.value.filter(t => String(t.id) !== String(idToRemove))]
+    saveBaseTemplatesStorage()
+  } else {
+    quickTemplates.value = [...quickTemplates.value.filter(t => String(t.id) !== String(idToRemove))]
+    saveQuickTemplatesStorage()
+  }
+  if (showTemplateManager.value && String(editingTemplateId.value) === String(idToRemove)) {
+    openNewTemplateForm(scope)
   }
 }
 
@@ -286,9 +461,70 @@ const createPageFromTemplate = async (tpl) => {
 }
 
 const resetDefaultQuickTemplates = () => {
-  quickTemplates.value = defaultQuickTemplates.map(t => ({ ...t }))
+  if (!baseQuickTemplates.value.length) {
+    if (typeof window !== 'undefined') {
+      window.alert('No hay plantillas en la base. Se abre el gestor en Base para añadir o restaurar.')
+    }
+    openNewTemplateForm('base')
+    return
+  }
+  const existingIds = new Set(quickTemplates.value.map(t => t.id))
+  const existingLabels = new Set(quickTemplates.value.map(t => (t.label || '').trim().toLowerCase()))
+  const toAdd = baseQuickTemplates.value.filter(
+    b => !existingIds.has(b.id) && !existingLabels.has((b.label || '').trim().toLowerCase())
+  )
+  if (toAdd.length) {
+    quickTemplates.value = [...quickTemplates.value, ...cloneTemplates(toAdd)]
+    saveQuickTemplatesStorage()
+  }
+  showTemplateManager.value = false
+}
+
+const replaceQuickWithBaseTemplates = () => {
+  if (!baseQuickTemplates.value.length) {
+    if (typeof window !== 'undefined') {
+      window.alert('No hay plantillas en la base para cargar.')
+    }
+    return
+  }
+  quickTemplates.value = cloneTemplates(baseQuickTemplates.value)
   saveQuickTemplatesStorage()
   showTemplateManager.value = false
+}
+
+const restoreFactoryBaseTemplates = () => {
+  baseQuickTemplates.value = cloneTemplates(defaultQuickTemplates)
+  saveBaseTemplatesStorage()
+}
+
+const clearBaseTemplates = () => {
+  if (!baseQuickTemplates.value.length) return
+  if (typeof window !== 'undefined' && !window.confirm('¿Eliminar todas las plantillas base?')) return
+  baseQuickTemplates.value = []
+  saveBaseTemplatesStorage()
+  if (tplScope.value === 'base') {
+    editingTemplateId.value = 'new'
+    tplFormIcon.value = '📄'
+    tplFormLabel.value = ''
+    tplFormStatus.value = 'todo'
+    tplFormContent.value = '# Nueva plantilla\n\n- [ ] Tarea 1\n'
+    tplFormAlsoInBase.value = false
+  }
+}
+
+const clearQuickTemplates = () => {
+  if (!quickTemplates.value.length) return
+  if (typeof window !== 'undefined' && !window.confirm('¿Eliminar todas las plantillas rápidas?')) return
+  quickTemplates.value = []
+  saveQuickTemplatesStorage()
+  if (tplScope.value === 'quick') {
+    editingTemplateId.value = 'new'
+    tplFormIcon.value = '📄'
+    tplFormLabel.value = ''
+    tplFormStatus.value = 'todo'
+    tplFormContent.value = '# Nueva plantilla\n\n- [ ] Tarea 1\n'
+    tplFormAlsoInBase.value = false
+  }
 }
 
 const activePage = ref(null)
@@ -2334,15 +2570,21 @@ const onWindowDrop = async (e) => {
   }
 }
 
-onMounted(() => {
-  spacesExpanded.value = false
-  sidebarPagesExpanded.value = false
-  sidebarTagsExpanded.value = false
-  sidebarTemplatesExpanded.value = false
-  showNewSpaceIcons.value = false
-  window.addEventListener('dragover', onWindowDragOver)
-  window.addEventListener('drop', onWindowDrop)
-})
+  onMounted(() => {
+    pullTemplatesFromServer(true)
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) pullTemplatesFromServer(false) })
+    window.addEventListener('focus', () => pullTemplatesFromServer(false))
+    setInterval(() => {
+      if (!document.hidden) pullTemplatesFromServer(false)
+    }, 3000)
+    spacesExpanded.value = false
+    sidebarPagesExpanded.value = false
+    sidebarTagsExpanded.value = false
+    sidebarTemplatesExpanded.value = false
+    showNewSpaceIcons.value = false
+    window.addEventListener('dragover', onWindowDragOver)
+    window.addEventListener('drop', onWindowDrop)
+  })
 
 onBeforeUnmount(() => {
   if (typeof _livePollTimer !== 'undefined' && _livePollTimer) {
@@ -3358,7 +3600,7 @@ onBeforeUnmount(() => {
         <div class="col-scroll">
           <div class="m-only-sp-notes m-show-in-spaces" :class="{ 'm-hide-in-extras': mobileTab === 'extras' }">
           <button type="button" class="spaces-collapse-btn" @click="spacesExpanded = !spacesExpanded" :aria-expanded="spacesExpanded"><span class="label-caps" style="margin:0;padding:0;border:none;">ESPACIOS ({{ spaces.length }})</span><span class="collapse-chevron">{{ spacesExpanded ? '▾' : '▸' }}</span></button>
-          <div v-show="spacesExpanded" class="spaces-collapsible-body">
+          <div v-show="spacesExpanded" class="spaces-collapsible-body" :style="getCollapsibleBodyStyle('spaces')">
           <div class="search-wrap space-search-wrap">
             <input
               v-model="spaceSearchQuery"
@@ -3468,7 +3710,7 @@ onBeforeUnmount(() => {
             <span class="label-caps" style="margin:0;padding:0;border:none;">ARCHIVOS / NOTAS ({{ treePages.length }})</span>
             <span class="collapse-chevron">{{ sidebarPagesExpanded ? '▾' : '▸' }}</span>
           </button>
-          <div v-show="sidebarPagesExpanded" class="sidebar-pages-drawer">
+          <div v-show="sidebarPagesExpanded" class="sidebar-pages-drawer" :style="getCollapsibleBodyStyle('pages')">
         <div class="pages-top">
           <div class="search-wrap">
             <input ref="searchInputRef" v-model="searchQuery" type="search" placeholder="Buscar (Ctrl+K)..." class="search-box" />
@@ -3597,7 +3839,7 @@ onBeforeUnmount(() => {
               <span class="label-caps" style="margin:0;padding:0;border:none;">ETIQUETAS ({{ allTags.length }})</span>
               <span class="collapse-chevron">{{ sidebarTagsExpanded ? '▾' : '▸' }}</span>
             </button>
-            <div v-show="sidebarTagsExpanded" class="tags-collapsible-body">
+            <div v-show="sidebarTagsExpanded" class="tags-collapsible-body" :style="getCollapsibleBodyStyle('tags')">
               <div class="search-wrap tag-search-wrap">
                 <input
                   v-model="tagSearchQuery"
@@ -3624,6 +3866,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="m-only-tpl-tags tpl-after-tags-section" :class="{ 'm-show-in-pages': mobileTab === 'pages', 'm-show-in-extras': mobileTab === 'extras' }">
+            <div class="section-after-tags-divider"></div>
             <div class="tpl-collapse-header">
               <button
                 type="button"
@@ -3637,7 +3880,35 @@ onBeforeUnmount(() => {
               </button>
 
             </div>
-            <div v-show="sidebarTemplatesExpanded" class="tpl-collapsible-body">
+            <div v-show="sidebarTemplatesExpanded" class="tpl-collapsible-body" :style="getCollapsibleBodyStyle('templates')">
+              <div class="tpl-empty-hint">
+                <button type="button" class="tiny-btn" @click="openNewTemplateForm('quick')">+ Crear plantilla</button>
+                <button
+                  type="button"
+                  :class="['tiny-btn', showBaseInSidebar ? 'primary-sm' : '']"
+                  @click="toggleBaseInSidebar"
+                >{{ showBaseInSidebar ? 'Ocultar plantillas base' : 'Mostrar plantillas base' }}</button>
+              </div>
+              <template v-if="showBaseInSidebar">
+                <div class="tpl-group-label">PLANTILLAS BASE ({{ baseQuickTemplates.length }})</div>
+                <div v-if="!baseQuickTemplates.length" class="tpl-group-empty">Sin plantillas base</div>
+                <div
+                  v-for="btpl in baseQuickTemplates"
+                  :key="'base-top-' + btpl.id"
+                  class="tpl-side-row"
+                >
+                  <button
+                    type="button"
+                    class="side-btn tpl-side-main"
+                    @click="createPageFromTemplate(btpl)"
+                  >
+                    <span>{{ btpl.icon || '📄' }} {{ btpl.label }}</span>
+                  </button>
+                  <button type="button" class="mini-ic-btn" title="Editar plantilla base" @click.stop="openEditTemplateForm(btpl, 'base')">✎</button>
+                  <button type="button" class="mini-ic-btn danger-txt" title="Eliminar plantilla base" @click.stop="deleteQuickTemplate(btpl.id, 'base')">🗑</button>
+                </div>
+                <div class="tpl-group-divider" role="separator"></div>
+              </template>
               <div
                 v-for="(tpl, idx) in quickTemplates"
                 :key="tpl.id"
@@ -3665,10 +3936,7 @@ onBeforeUnmount(() => {
                 <button type="button" class="mini-ic-btn" title="Editar plantilla" @click.stop="openEditTemplateForm(tpl)">✎</button>
                 <button type="button" class="mini-ic-btn danger-txt" title="Eliminar plantilla" @click.stop="deleteQuickTemplate(tpl.id)">🗑</button>
               </div>
-              <div v-if="!quickTemplates.length" class="tpl-empty-hint">
-                <button type="button" class="tiny-btn" @click="openNewTemplateForm">+ Crear plantilla</button>
-                <button type="button" class="tiny-btn" @click="resetDefaultQuickTemplates">Base</button>
-              </div>
+            
             </div>
           </div>
 
@@ -4144,27 +4412,43 @@ onBeforeUnmount(() => {
 
     <div v-if="showTemplateManager" class="modal-backdrop" @click.self="showTemplateManager = false">
       <div class="modal-card wide-modal">
-        <h3>{{ editingTemplateId === 'new' ? 'Nueva plantilla rápida' : 'Editar plantilla rápida' }}</h3>
+        <h3>{{ editingTemplateId === 'new' ? 'Nueva plantilla' : 'Editar plantilla' }}</h3>
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:10px;">
+          <span class="label-caps" style="margin:0;padding:0;border:none;">Destino:</span>
+          <button
+            type="button"
+            :class="['tiny-btn', tplScope === 'quick' ? 'primary-sm' : '']"
+            @click="openNewTemplateForm('quick')"
+          >Rápida ({{ quickTemplates.length }})</button>
+          <button
+            type="button"
+            :class="['tiny-btn', tplScope === 'base' ? 'primary-sm' : '']"
+            @click="openNewTemplateForm('base')"
+          >Base ({{ baseQuickTemplates.length }})</button>
+          <button type="button" class="tiny-btn" @click="replaceQuickWithBaseTemplates">Reemplazar rápidas con base</button>
+          <button v-if="tplScope === 'quick'" type="button" class="tiny-btn danger-txt" @click="clearQuickTemplates">Limpiar rápidas</button>
+          <button v-if="tplScope === 'base'" type="button" class="tiny-btn danger-txt" @click="clearBaseTemplates">Limpiar base</button>
+          <button v-if="tplScope === 'base'" type="button" class="tiny-btn" @click="restoreFactoryBaseTemplates">Restaurar fábrica</button>
+        </div>
         <div class="tpl-manager-list">
           <button
             type="button"
             :class="['tiny-btn', editingTemplateId === 'new' ? 'primary-sm' : '']"
-            @click="openNewTemplateForm"
-          >+ Nueva</button>
+            @click="openNewTemplateForm(tplScope)"
+          >+ Nueva {{ tplScope === 'base' ? 'base' : 'rápida' }}</button>
           <button
-            v-for="tpl in quickTemplates"
+            v-for="tpl in activeTemplateList"
             :key="tpl.id"
             type="button"
             :class="['tiny-btn', editingTemplateId === tpl.id ? 'primary-sm' : '']"
-            @click="openEditTemplateForm(tpl)"
+            @click="openEditTemplateForm(tpl, tplScope)"
           >{{ tpl.icon }} {{ tpl.label }}</button>
-          <button type="button" class="tiny-btn" @click="resetDefaultQuickTemplates">Restaurar base</button>
         </div>
 
         <div class="tpl-form-fields">
           <div style="display:flex; gap:8px; align-items:center;">
             <input v-model="tplFormIcon" class="icon-input" maxlength="4" title="Icono de la plantilla" />
-            <input v-model="tplFormLabel" class="mini-input" style="flex:1;" placeholder="Nombre de la plantilla..." />
+            <input v-model="tplFormLabel" class="mini-input" style="flex:1;" placeholder="Nombre de la plantilla..." @keydown.enter.prevent="submitTemplateWithEnter" />
             <select v-model="tplFormStatus" class="mini-sel">
               <option value="todo">Pendiente</option>
               <option value="doing">En curso</option>
@@ -4186,6 +4470,10 @@ onBeforeUnmount(() => {
             rows="7"
             placeholder="Contenido Markdown... Variables: {{fecha}}, {{hora}}, {{espacio}}"
           ></textarea>
+          <label style="display:flex; align-items:center; gap:6px; font-size:13px; cursor:pointer;">
+            <input type="checkbox" v-model="tplFormAlsoInBase" />
+            <span>{{ tplScope === 'base' ? 'Añadir también a plantillas rápidas (barra izquierda)' : 'Añadir / actualizar también en las plantillas base' }}</span>
+          </label>
         </div>
 
         <div class="tpl-modal-actions">
@@ -4197,7 +4485,7 @@ onBeforeUnmount(() => {
           >Eliminar plantilla</button>
           <div class="tpl-modal-right">
             <button type="button" class="tiny-btn" @click="showTemplateManager = false">Cancelar</button>
-            <button type="button" class="primary-sm" @click="saveQuickTemplateForm">Guardar</button>
+            <button type="button" :class="['primary-sm', tplEnterActive ? 'is-enter-pressed' : '']" @click="saveQuickTemplateForm">Guardar</button>
           </div>
         </div>
       </div>
@@ -4688,7 +4976,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 .mini-ic-btn { background: transparent; border: 1px solid transparent; color: var(--muted); border-radius: 5px; padding: 3px 5px; font-size: 0.75rem; cursor: pointer; line-height: 1; }
 .mini-ic-btn:hover { background: var(--bg-3); color: var(--text); border-color: var(--border); }
 .mini-ic-btn.danger-txt:hover { color: #ff6b6b; }
-.tpl-empty-hint { display: flex; gap: 6px; padding: 4px 8px; }
+.tpl-empty-hint { display: flex; align-items: center; gap: 6px; padding: 4px 8px; flex-wrap: nowrap; }
 .tpl-manager-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
 .tpl-form-fields { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
 .tpl-textarea { width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-1); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.83rem; resize: vertical; }
@@ -5535,5 +5823,147 @@ a.m-btn, .m-btn { text-decoration: none !important; }
 }
 }
 }
+}
+.primary-sm.is-enter-pressed {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+  transform: scale(0.98);
+}
+
+.tpl-group-label { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; opacity: 0.65; padding: 4px 8px 2px; }
+.tpl-group-empty { font-size: 12px; opacity: 0.6; padding: 2px 8px 6px; }
+.tpl-group-divider { height: 1px; background: var(--border); opacity: 0.85; margin: 8px 6px; }
+
+.spaces-collapsible-body,
+.sidebar-pages-drawer,
+.tags-collapsible-body,
+.tpl-collapsible-body {
+  scrollbar-width: thin;
+}
+
+/* === SEPARADORES LIMPIOS SIN REDUNDANCIA EN SIDEBAR === */
+.section-after-tags-divider {
+  display: none !important;
+}
+.tpl-after-tags-section {
+  border-top: none !important;
+  margin-top: 0 !important;
+  padding-top: 0 !important;
+}
+.tpl-group-divider {
+  height: 1px;
+  background: var(--border);
+  opacity: 0.85;
+  margin: 8px 6px;
+}
+
+
+/* === SIN SEPARADOR INFERIOR EN ETIQUETAS === */
+.tags-collapsible-body,
+.m-only-tpl-tags:not(.tpl-after-tags-section) {
+  border-bottom: none !important;
+  padding-bottom: 0 !important;
+}
+
+
+/* === SIN LINEA DEBAJO DE ETIQUETAS (.mobile-tags-after-notes) === */
+.mobile-tags-after-notes,
+.m-only-tags,
+.tags-collapsible-body {
+  border-bottom: none !important;
+  box-shadow: none !important;
+}
+
+
+/* === MODO MOVIL: MISMOS SEPARADORES Y DESPLEGABLES === */
+@media (max-width: 900px) {
+  .col-spaces.m-show .section-after-tags-divider,
+  .col-spaces.m-show .mobile-after-notes-divider {
+    display: none !important;
+  }
+  .col-spaces.m-show .tpl-after-tags-section,
+  .col-spaces.m-show .tpl-after-tags-section .spaces-collapse-btn {
+    border-top: none !important;
+    margin-top: 0 !important;
+    padding-top: 0 !important;
+  }
+  .col-spaces.m-show .mobile-tags-after-notes,
+  .col-spaces.m-show .m-only-tags,
+  .col-spaces.m-show .tags-collapsible-body {
+    border-bottom: none !important;
+    box-shadow: none !important;
+  }
+  .col-spaces.m-show .spaces-collapsible-body,
+  .col-spaces.m-show .sidebar-pages-drawer,
+  .col-spaces.m-show .tags-collapsible-body,
+  .col-spaces.m-show .tpl-collapsible-body {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+}
+
+
+/* === BOTONES DE PLANTILLAS EN UNA LINEA Y ESTILO UNIFORME === */
+.tpl-empty-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  flex-wrap: nowrap;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.tpl-empty-hint .tiny-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  font-size: 0.65rem;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  padding: 5px 6px;
+  line-height: 1.2;
+}
+@media (max-width: 900px) {
+  .col-spaces.m-show .tpl-empty-hint {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    flex-wrap: nowrap;
+  }
+  .col-spaces.m-show .tpl-empty-hint .tiny-btn {
+    white-space: nowrap;
+    flex: 1 1 0;
+    min-width: 0;
+    font-size: 0.76rem;
+    padding: 5px 6px;
+  }
+}
+
+
+
+/* === SEPARADOR FORZADO MOVIL ETIQUETAS -> PLANTILLAS === */
+@media (max-width: 900px) {
+  .col-spaces .tpl-after-tags-section .section-after-tags-divider,
+  .col-spaces.m-show .tpl-after-tags-section .section-after-tags-divider {
+    display: block !important;
+    width: 100% !important;
+    height: 1px !important;
+    min-height: 1px !important;
+    background-color: var(--border) !important;
+    border: none !important;
+    margin: 10px 0 8px !important;
+    padding: 0 !important;
+    opacity: 1 !important;
+    visibility: visible !important;
+    flex-shrink: 0 !important;
+  }
 }
 </style>

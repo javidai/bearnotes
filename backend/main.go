@@ -110,6 +110,8 @@ mux.HandleFunc("GET /api/settings", apiKeyMiddleware(handleGetSettings))
 mux.HandleFunc("PUT /api/settings", apiKeyMiddleware(handleUpdateSettings))
 mux.HandleFunc("GET /api/pasit", apiKeyMiddleware(handleGetPasit))
 mux.HandleFunc("PUT /api/pasit", apiKeyMiddleware(handleUpdatePasit))
+mux.HandleFunc("GET /api/templates", apiKeyMiddleware(handleGetTemplates))
+mux.HandleFunc("PUT /api/templates", apiKeyMiddleware(handleUpdateTemplates))
 
 // Páginas / documentos (con jerarquía, mover y copiar entre espacios)
 mux.HandleFunc("GET /api/pages", apiKeyMiddleware(handleListPages))
@@ -581,6 +583,71 @@ http.Error(w, err.Error(), http.StatusInternalServerError)
 return
 }
 writeJSON(w, map[string]string{"announcement": body.Announcement})
+}
+
+func handleGetTemplates(w http.ResponseWriter, r *http.Request) {
+var rawQuick, rawBase string
+_ = db.QueryRow("SELECT value FROM settings WHERE key='quick_templates'").Scan(&rawQuick)
+_ = db.QueryRow("SELECT value FROM settings WHERE key='base_quick_templates'").Scan(&rawBase)
+
+var quickParsed any
+var baseParsed any
+hasQuick := false
+hasBase := false
+
+if strings.TrimSpace(rawQuick) != "" {
+if err := json.Unmarshal([]byte(rawQuick), &quickParsed); err == nil && quickParsed != nil {
+hasQuick = true
+}
+}
+if strings.TrimSpace(rawBase) != "" {
+if err := json.Unmarshal([]byte(rawBase), &baseParsed); err == nil && baseParsed != nil {
+hasBase = true
+}
+}
+
+writeJSON(w, map[string]any{
+"has_quick": hasQuick,
+"has_base":  hasBase,
+"quick":     quickParsed,
+"base":      baseParsed,
+})
+}
+
+func handleUpdateTemplates(w http.ResponseWriter, r *http.Request) {
+var body struct {
+Quick any `json:"quick"`
+Base  any `json:"base"`
+}
+if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+http.Error(w, "Bad request", http.StatusBadRequest)
+return
+}
+if body.Quick != nil {
+bQuick, err := json.Marshal(body.Quick)
+if err != nil {
+http.Error(w, err.Error(), http.StatusInternalServerError)
+return
+}
+if _, err := db.Exec(`INSERT INTO settings (key, value) VALUES ('quick_templates', ?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(bQuick)); err != nil {
+http.Error(w, err.Error(), http.StatusInternalServerError)
+return
+}
+}
+if body.Base != nil {
+bBase, err := json.Marshal(body.Base)
+if err != nil {
+http.Error(w, err.Error(), http.StatusInternalServerError)
+return
+}
+if _, err := db.Exec(`INSERT INTO settings (key, value) VALUES ('base_quick_templates', ?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(bBase)); err != nil {
+http.Error(w, err.Error(), http.StatusInternalServerError)
+return
+}
+}
+handleGetTemplates(w, r)
 }
 
 func handleGetPasit(w http.ResponseWriter, r *http.Request) {
