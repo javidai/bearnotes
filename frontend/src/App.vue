@@ -958,6 +958,7 @@ const showKeysModal = ref(false)
 const apiKeys = ref([])
 const newKeyName = ref('')
 const generatedKey = ref('')
+const keyCopied = ref(false)
 
 const editorRef = ref(null)
 const searchInputRef = ref(null)
@@ -2663,8 +2664,45 @@ const deletePage = async () => {
 
 const openKeysModal = async () => {
   generatedKey.value = ''
+  keyCopied.value = false
   apiKeys.value = await api('/api/keys')
   showKeysModal.value = true
+}
+
+const copySecretValue = async (text) => {
+  const val = String(text || '').trim()
+  if (!val) return false
+  try {
+    if (navigator.clipboard && window.isSecureContext && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(val)
+      return true
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = val
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.top = '-9999px'
+    ta.style.left = '-9999px'
+    document.body.appendChild(ta)
+    ta.select()
+    ta.setSelectionRange(0, val.length)
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return !!ok
+  } catch {
+    return false
+  }
+}
+
+const copyGeneratedKey = async () => {
+  if (!generatedKey.value) return
+  const ok = await copySecretValue(generatedKey.value)
+  if (ok) {
+    keyCopied.value = true
+    setTimeout(() => { keyCopied.value = false }, 2200)
+  }
 }
 
 const createApiKey = async () => {
@@ -2674,6 +2712,7 @@ const createApiKey = async () => {
     body: JSON.stringify({ name: newKeyName.value || 'Token personal' })
   })
   newKeyName.value = ''
+  keyCopied.value = false
   generatedKey.value = res.secret_key
   apiKeys.value = await api('/api/keys')
 }
@@ -4387,7 +4426,13 @@ onBeforeUnmount(() => {
           <button class="primary-sm" @click="createApiKey">Generar</button>
         </div>
         <div v-if="generatedKey" class="secret-box">
-          Copia tu clave: <code>{{ generatedKey }}</code>
+          <div class="secret-box-label">Copia tu clave (solo se muestra una vez):</div>
+          <div class="secret-box-row">
+            <code class="secret-key-code" @click="copyGeneratedKey">{{ generatedKey }}</code>
+            <button type="button" class="primary-sm secret-copy-btn" @click="copyGeneratedKey">
+              {{ keyCopied ? '✓ Copiada' : 'Copiar' }}
+            </button>
+          </div>
         </div>
         <div class="keys-list">
           <div v-for="k in apiKeys" :key="k.id" class="key-item">
@@ -4961,7 +5006,11 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 .logs-list { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; }
 .log-row { font-size: 0.74rem; padding: 5px 7px; border-radius: 5px; background: var(--bg-1); border: 1px solid var(--border); display: flex; gap: 8px; align-items: baseline; }
 .log-row span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.secret-box { padding: 8px; border-radius: 6px; background: var(--bg-1); border: 1px dashed var(--accent); font-size: 0.78rem; word-break: break-all; }
+.secret-box { padding: 10px; border-radius: 8px; background: var(--bg-1); border: 1px dashed var(--accent); display: flex; flex-direction: column; gap: 8px; }
+.secret-box-label { font-size: 0.76rem; color: var(--muted); user-select: none; -webkit-user-select: none; }
+.secret-box-row { display: flex; align-items: center; gap: 8px; }
+.secret-key-code { flex: 1; min-width: 0; padding: 7px 9px; border-radius: 6px; background: var(--bg-2); border: 1px solid var(--border); color: var(--text); font-size: 0.78rem; word-break: break-all; user-select: all; -webkit-user-select: all; cursor: pointer; }
+.secret-copy-btn { flex-shrink: 0; white-space: nowrap; }
 .keys-list { display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto; }
 .key-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 0.82rem; padding: 6px 8px; background: var(--bg-1); border-radius: 6px; }
 
