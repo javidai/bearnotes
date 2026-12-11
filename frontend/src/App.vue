@@ -851,6 +851,18 @@ const toggleSelectMode = () => {
   }
 }
 
+const selectAllInCurrentSpace = () => {
+  const baseList = (typeof filteredPages !== 'undefined' && Array.isArray(filteredPages.value) && filteredPages.value.length)
+    ? filteredPages.value
+    : (Array.isArray(pages.value) ? pages.value : [])
+  const scoped = (activeSpaceId.value && activeSpaceId.value !== 'all' && baseList.some(x => x && x.space_id !== undefined))
+    ? baseList.filter(x => String(x.space_id) === String(activeSpaceId.value))
+    : baseList
+  const ids = scoped.map(x => Number(x.id)).filter(n => !Number.isNaN(n))
+  selectedPageIds.value = ids
+  selectMode.value = ids.length > 0
+}
+
 const clearSelection = () => {
   selectedPageIds.value = []
   selectMode.value = false
@@ -2371,6 +2383,47 @@ const applyFormatAction = async (action) => {
       nextStart = selStart + 1
       nextEnd = nextStart + label.length
     }
+  } else if (action.type === 'color') {
+    const color = (action.color || '').trim()
+    const inner = hasSel ? selectedText : (action.placeholder || 'texto')
+    const sameOpen = color ? `<span style="color:${color}">` : ''
+    const anySpanMatch = selectedText.match(/^<span\s+style="color:[^"]+">([\s\S]*?)<\/span>$/i)
+    if (!color) {
+      const un = anySpanMatch ? anySpanMatch[1] : selectedText
+      nextContent = content.slice(0, selStart) + un + content.slice(selEnd)
+      nextStart = selStart
+      nextEnd = nextStart + un.length
+    } else if (hasSel && selectedText.startsWith(sameOpen) && selectedText.endsWith('</span>') && selectedText.length > sameOpen.length + 7) {
+      const un = selectedText.slice(sameOpen.length, selectedText.length - 7)
+      nextContent = content.slice(0, selStart) + un + content.slice(selEnd)
+      nextStart = selStart
+      nextEnd = nextStart + un.length
+    } else {
+      const cleanInner = anySpanMatch ? anySpanMatch[1] : inner
+      const rep = `${sameOpen}${cleanInner}</span>`
+      nextContent = content.slice(0, selStart) + rep + content.slice(selEnd)
+      nextStart = selStart + sameOpen.length
+      nextEnd = nextStart + cleanInner.length
+    }
+  } else if (action.type === 'align') {
+    const align = (action.align || 'left').trim()
+    const lineStart = content.lastIndexOf('\n', selStart - 1) + 1
+    const lineEndIdx = content.indexOf('\n', selEnd)
+    const blockEnd = lineEndIdx === -1 ? content.length : lineEndIdx
+    const block = content.slice(lineStart, blockEnd)
+    const openTag = `<div style="text-align:${align}">`
+    const closeTag = `</div>`
+    const existingMatch = block.match(/^<div\s+style="text-align:(left|center|right|justify)">([\s\S]*?)<\/div>$/i)
+    let rep
+    if (existingMatch && existingMatch[1].toLowerCase() === align.toLowerCase()) {
+      rep = existingMatch[2]
+    } else {
+      const innerBlock = existingMatch ? existingMatch[2] : (block || (action.placeholder || 'texto'))
+      rep = `${openTag}${innerBlock}${closeTag}`
+    }
+    nextContent = content.slice(0, lineStart) + rep + content.slice(blockEnd)
+    nextStart = lineStart
+    nextEnd = lineStart + rep.length
   } else if (action.type === 'insert') {
     nextContent = content.slice(0, selStart) + action.text + content.slice(selEnd)
     const off = action.cursorOffset ?? action.text.length
@@ -2613,6 +2666,11 @@ const onEditorKeydown = (e) => {
   if (isMod && e.key.toLowerCase() === 'y') {
     e.preventDefault()
     redoEdit()
+    return
+  }
+  if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.isComposing && activePage.value) {
+    e.preventDefault()
+    void applyFormatAction({ type: 'insert', text: '<br>\n', cursorOffset: 5 })
     return
   }
   if (e.key === 'Escape') {
@@ -3765,9 +3823,12 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="selectMode || selectedCount > 0" class="bulk-bar">
-          <div class="bulk-top">
-            <strong>{{ selectedCount }} seleccionada(s)</strong>
-            <button type="button" class="tiny-btn" @click="clearSelection">Cancelar</button>
+          <div class="bulk-top" style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:nowrap;">
+            <strong style="white-space:nowrap;">{{ selectedCount }} sel.</strong>
+            <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+              <button type="button" class="tiny-btn" style="padding:2px 6px;white-space:nowrap;" @click="selectAllInCurrentSpace" title="Seleccionar todas las páginas del espacio" aria-label="Seleccionar todas las páginas del espacio">☑️ Todas</button>
+              <button type="button" class="tiny-btn" style="padding:2px 6px;white-space:nowrap;" @click="clearSelection" title="Cancelar selección" aria-label="Cancelar selección">✖️</button>
+            </div>
           </div>
           <div class="bulk-actions">
             <select v-model="targetSpaceId" class="mini-sel bulk-sel" title="Espacio destino para mover">
@@ -3996,32 +4057,29 @@ onBeforeUnmount(() => {
           @touchend="cancelLongPress"
           @touchmove="cancelLongPress"
         >
-          <div class="viewbar-left">
+          <div class="viewbar-left" style="display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0;flex-wrap:wrap;">
             <button class="m-back" @click="mobileTab = 'pages'" title="Ir a Principal">← 🏠 Principal</button>
             <button :class="['v-btn', workspaceView === 'doc' ? 'active' : '']" @click="workspaceView = 'doc'">📄 Doc</button>
             <button :class="['v-btn', workspaceView === 'base' ? 'active' : '']" @click="workspaceView = 'base'">🗃️ Base</button>
             <button :class="['v-btn', workspaceView === 'kanban' ? 'active' : '']" @click="workspaceView = 'kanban'">📌 Kanban</button>
             <button :class="['v-btn', workspaceView === 'calendar' ? 'active' : '']" @click="workspaceView = 'calendar'">📅 Calendario</button>
             <button :class="['v-btn', workspaceView === 'timeline' ? 'active' : '']" @click="workspaceView = 'timeline'">⏳ Timeline</button>
+            </div>
+          <div class="viewbar-right-meta" style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;margin-left:auto;flex-shrink:0;">
+            <span class="save-label" style="flex-shrink:0;white-space:nowrap;">{{ saveStatus }}</span>
+            <span v-if="activePage" class="stats-pill mobile-stats-below" style="flex-shrink:0;white-space:nowrap;">{{ pageStats.words }} pal · {{ pageStats.mins }} min</span>
           </div>
-          <div class="viewbar-right">
-            <span v-if="activePage" class="stats-pill">{{ pageStats.words }} pal · {{ pageStats.mins }} min</span>
-            <button
-              v-if="activePage"
-              type="button"
-              :class="['m-btn', shareModalOpen ? 'active' : '']"
-              @click="openShareModal(activePage)"
-              title="Compartir o exportar nota"
-             style="display:inline-flex;align-items:center;gap:6px;"><svg class="share-node-ico" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="2.8" fill="currentColor" stroke="none"/><circle cx="6" cy="12" r="2.8" fill="currentColor" stroke="none"/><circle cx="18" cy="19" r="2.8" fill="currentColor" stroke="none"/><line x1="8.4" y1="10.7" x2="15.6" y2="6.3"/><line x1="8.4" y1="13.3" x2="15.6" y2="17.7"/></svg><span>Compartir</span></button>
-            <button type="button" :class="['m-btn', pasitOpen ? 'active' : '']" @click="pasitOpen = !pasitOpen; if (pasitOpen) focusMode = true" title="Abrir tablón de Post-it" style="display:inline-flex;align-items:center;gap:6px;"><span style="display:inline-block;width:13px;height:13px;background:#facc15;border:1.5px solid #ca8a04;border-radius:2px;box-shadow:0 1px 2px rgba(0,0,0,.35);"></span><span>Post-it</span></button>
-            <button type="button" :class="['m-btn', focusMode ? 'active' : '']" @click="focusMode = !focusMode" title="Modo foco">🎯 Foco</button>
-            <span class="save-label">{{ saveStatus }}</span>
-          </div>
+
         </header>
 
         <template v-if="workspaceView === 'doc'">
           <template v-if="activePage">
             <div class="doc-meta-strip">
+              <div class="doc-right-modes">
+                <button :class="['m-btn', editorMode === 'edit' ? 'active' : '']" @click="editorMode = 'edit'">Editar</button>
+                <button :class="['m-btn', editorMode === 'split' ? 'active' : '']" @click="editorMode = 'split'">Dividido</button>
+                <button :class="['m-btn', editorMode === 'preview' ? 'active' : '']" @click="editorMode = 'preview'">Vista</button>
+              </div>
               <select v-model="activePage.space_id" @change="savePageObj(activePage, { clearParent: true })" class="meta-select" title="Espacio actual">
                 <option v-for="s in spaces" :key="s.id" :value="s.id">{{ s.icon }} {{ s.name }}</option>
               </select>
@@ -4061,16 +4119,22 @@ onBeforeUnmount(() => {
                 <input type="checkbox" v-model="activePage.verified" @change="savePageObj(activePage)" /> Verificada
               </label>
 
-              <div class="doc-right-modes">
-                <button :class="['m-btn', editorMode === 'edit' ? 'active' : '']" @click="editorMode = 'edit'">Editar</button>
-                <button :class="['m-btn', editorMode === 'split' ? 'active' : '']" @click="editorMode = 'split'">Dividido</button>
-                <button :class="['m-btn', editorMode === 'preview' ? 'active' : '']" @click="editorMode = 'preview'">Vista</button>
-                <span class="doc-action-sep" aria-hidden="true"></span>
-                <button type="button" class="m-btn" @click="triggerImport" title="Importar / Adjuntar">📥 Adjuntar</button>
-                <a class="m-btn" href="/api/export/zip" title="Exportar ZIP">📦 ZIP</a>
-                <button type="button" class="m-btn danger-action" @click="deletePage" title="Eliminar nota">🗑️ Eliminar</button>
-              </div>
             </div>
+              <div class="viewbar-right">
+                <button type="button" v-if="activePage" class="m-btn" @click="triggerImport" title="Importar / Adjuntar">📥 Adjuntar</button>
+                <button
+                  v-if="activePage"
+                  type="button"
+                  :class="['m-btn', shareModalOpen ? 'active' : '']"
+                  @click="openShareModal(activePage)"
+                  title="Compartir o exportar nota"
+                 style="display:inline-flex;align-items:center;gap:6px;"><svg class="share-node-ico" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="2.8" fill="currentColor" stroke="none"/><circle cx="6" cy="12" r="2.8" fill="currentColor" stroke="none"/><circle cx="18" cy="19" r="2.8" fill="currentColor" stroke="none"/><line x1="8.4" y1="10.7" x2="15.6" y2="6.3"/><line x1="8.4" y1="13.3" x2="15.6" y2="17.7"/></svg><span>Compartir</span></button>
+                <button type="button" :class="['m-btn', pasitOpen ? 'active' : '']" @click="pasitOpen = !pasitOpen; if (pasitOpen) focusMode = true" title="Abrir tablón de Post-it" style="display:inline-flex;align-items:center;gap:6px;"><span style="display:inline-block;width:13px;height:13px;background:#facc15;border:1.5px solid #ca8a04;border-radius:2px;box-shadow:0 1px 2px rgba(0,0,0,.35);"></span><span>Post-it</span></button>
+                <button type="button" :class="['m-btn', focusMode ? 'active' : '']" @click="focusMode = !focusMode" title="Modo foco">🎯 Foco</button>
+                <a v-if="activePage" class="m-btn" href="/api/export/zip" title="Exportar ZIP">📦 ZIP</a>
+                <button type="button" v-if="activePage" class="m-btn danger-action" @click="deletePage" title="Eliminar nota" aria-label="Eliminar nota">🗑️</button>
+              </div>
+
 
             <div
               v-if="editorMode !== 'preview'"
@@ -4085,18 +4149,41 @@ onBeforeUnmount(() => {
               <span class="sep"></span>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'linePrefix', prefix: '# ' })">H1</button>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'linePrefix', prefix: '## ' })">H2</button>
+              <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'linePrefix', prefix: '> ' })">&gt; Cita</button>
+              <span class="sep"></span>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'wrap', before: '**', after: '**', placeholder: 'texto' })"><strong>B</strong></button>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'wrap', before: '*', after: '*', placeholder: 'texto' })"><em>I</em></button>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'wrap', before: '~~', after: '~~', placeholder: 'texto' })"><s>S</s></button>
+              <select
+                class="fmt-chip fmt-select"
+                aria-label="Color de letra"
+                title="Color de letra"
+                @mousedown.stop
+                @change="(e) => { applyFormatAction({ type: 'color', color: e.target.value }); e.target.value = '' }"
+              >
+                <option value="" disabled selected>Color</option>
+                <option value="#4ade80">Verde</option>
+                <option value="#fbbf24">Ámbar</option>
+                <option value="#f87171">Rojo</option>
+                <option value="#38bdf8">Azul</option>
+                <option value="#c084fc">Violeta</option>
+                <option value="clear">Quitar color</option>
+              </select>
+              <span class="sep"></span>
+              <button type="button" class="fmt-chip" title="Alinear izquierda" @mousedown.prevent @click="applyFormatAction({ type: 'align', align: 'left' })">≡ Izq</button>
+              <button type="button" class="fmt-chip" title="Centrar" @mousedown.prevent @click="applyFormatAction({ type: 'align', align: 'center' })">≣ Centro</button>
+              <button type="button" class="fmt-chip" title="Alinear derecha" @mousedown.prevent @click="applyFormatAction({ type: 'align', align: 'right' })">≡ Der</button>
+              <button type="button" class="fmt-chip" title="Justificar" @mousedown.prevent @click="applyFormatAction({ type: 'align', align: 'justify' })">☰ Just.</button>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'linePrefix', prefix: '- [ ] ' })">[ ] Tarea</button>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'linePrefix', prefix: '- ' })">• Lista</button>
-              <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'wrap', before: '`', after: '`', placeholder: 'codigo' })">`code`</button>
-              <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'wrap', before: '```text\n', after: '\n```', placeholder: 'codigo' })">```</button>
-              <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'linePrefix', prefix: '> ' })">&gt; Cita</button>
+              <span class="sep"></span>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="tableMenuOpen = !tableMenuOpen">Tabla ▾</button>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'link' })">Enlace</button>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'wrap', before: '[[', after: ']]', placeholder: 'Título de página' })">[[Wiki]]</button>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'insert', text: todayISO() })">Fecha</button>
+              <button type="button" class="fmt-chip" title="Salto de línea visible en vista" @mousedown.prevent @click="applyFormatAction({ type: 'insert', text: '<br>\n', cursorOffset: 5 })">↵ Salto</button>
+              <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'wrap', before: '`', after: '`', placeholder: 'codigo' })">`code`</button>
+              <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'wrap', before: '```text\n', after: '\n```', placeholder: 'codigo' })">```</button>
             </div>
 
             <div :class="['doc-split', `mode-${editorMode}`, { 'is-file-drop': isFileDraggingOver }]" @dragenter="onEditorDragEnter" @dragover="onEditorDragOver" @dragleave="onEditorDragLeave" @drop="onEditorDrop">
@@ -4880,6 +4967,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 .fmt-chip { padding: 4px 8px; border-radius: 5px; border: 1px solid var(--border); background: var(--bg-1); color: var(--text); font-size: 0.76rem; cursor: pointer; flex-shrink: 0; }
 .fmt-chip:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .fmt-chip:disabled { opacity: 0.35; cursor: not-allowed; }
+.fmt-select { padding-right: 6px; }
 
 .doc-split { flex: 1; display: grid; min-height: 0; overflow: hidden; transition: outline-color .15s ease, box-shadow .15s ease; }
 .audio-embed-wrap { margin: 8px 0 12px; }
@@ -6015,4 +6103,618 @@ a.m-btn, .m-btn { text-decoration: none !important; }
     flex-shrink: 0 !important;
   }
 }
+
+/* Sistema responsive: 2 filas centradas por defecto y 1 sola línea centrada en modo foco amplio */
+.bn-root .doc-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.bn-root .doc-meta-strip > .meta-select,
+.bn-root .doc-meta-strip > .check-inline {
+  flex: 0 1 auto;
+  min-height: 30px;
+  border-radius: 999px;
+}
+
+.bn-root .doc-meta-strip > .check-inline {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 2px 10px;
+  background: color-mix(in srgb, var(--bg-2) 75%, transparent);
+}
+
+@media (max-width: 768px) {
+.bn-root .doc-meta-strip > .doc-right-modes {
+  flex: 1 1 100%;
+  margin-left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 8px;
+  margin-top: 2px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+}
+
+.bn-root .doc-right-modes .m-btn {
+  min-height: 30px;
+  border-radius: 999px;
+  padding: 4px 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.bn-root .doc-right-modes .doc-action-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+  margin: 0 4px;
+  flex-shrink: 0;
+}
+
+@media (min-width: 1180px) {
+  .bn-root.focus-on .doc-meta-strip {
+    flex-wrap: nowrap;
+    justify-content: center;
+    gap: 6px 8px;
+    padding: 6px 12px;
+    overflow-x: auto;
+  }
+  .bn-root.focus-on .doc-meta-strip > .meta-select {
+    max-width: 132px;
+    font-size: 0.75rem;
+    padding: 3px 7px;
+  }
+  .bn-root.focus-on .doc-meta-strip > .check-inline {
+    padding: 2px 8px;
+    font-size: 0.76rem;
+    white-space: nowrap;
+  }
+  .bn-root.focus-on .doc-meta-strip > .doc-right-modes {
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
+    justify-content: center;
+    gap: 5px;
+    padding-top: 0;
+    margin-top: 0;
+    border-top: none;
+    padding-left: 8px;
+    margin-left: 4px;
+    border-left: 1px solid var(--border);
+  }
+  .bn-root.focus-on .doc-right-modes .m-btn {
+    padding: 3px 9px;
+    font-size: 0.74rem;
+  }
+}
+
+@media (max-width: 768px) {
+  .bn-root .doc-meta-strip {
+    padding: 6px 8px;
+    gap: 5px 6px;
+  }
+  .bn-root .doc-meta-strip > .meta-select {
+    flex: 1 1 30%;
+    max-width: 34%;
+    min-width: 0;
+    min-height: 28px;
+    font-size: 0.72rem;
+    padding: 2px 6px;
+    text-overflow: ellipsis;
+  }
+  .bn-root .doc-meta-strip > .check-inline {
+    flex: 0 1 auto;
+    min-height: 28px;
+    font-size: 0.72rem;
+    padding: 2px 7px;
+    gap: 4px;
+  }
+  .bn-root .doc-meta-strip > .check-inline .meta-date {
+    max-width: 106px;
+    min-height: 24px;
+    font-size: 0.69rem;
+    padding: 1px 4px;
+  }
+  .bn-root .doc-meta-strip > .doc-right-modes {
+    flex: 1 1 100%;
+    justify-content: center;
+    gap: 4px;
+    padding-top: 5px;
+    margin-top: 1px;
+  }
+  .bn-root .doc-right-modes .m-btn {
+    padding: 3px 8px;
+    font-size: 0.72rem;
+    min-height: 28px;
+  }
+  .bn-root .doc-right-modes .doc-action-sep {
+    height: 15px;
+    margin: 0 2px;
+  }
+}
+
+
+/* Ocultar barra inferior duplicada (.m-nav) en modo móvil al usarse los botones superiores */
+@media (max-width: 768px) {
+  .bn-root .m-nav {
+    display: none !important;
+  }
+}
+
+
+/* Refinado visual PRO para cabecera, chips, vistas y barra de estado (responsive) */
+.bn-root .viewbar-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bn-root .viewbar-right .stats-pill,
+.bn-root .viewbar-right .save-label {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-2) 82%, transparent);
+  color: var(--muted);
+}
+
+.bn-root .viewbar-right .save-label {
+  color: var(--text);
+}
+
+.bn-root .viewbar-right .m-btn {
+  min-height: 28px;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+  .bn-root .top-search-filters-bar .q-chips-row,
+  .bn-root .top-search-filters-bar .quick-chips {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 6px;
+    padding-bottom: 2px;
+  }
+  .bn-root .top-search-filters-bar .q-chips-row::-webkit-scrollbar,
+  .bn-root .top-search-filters-bar .quick-chips::-webkit-scrollbar {
+    display: none;
+  }
+  .bn-root .top-search-filters-bar .q-chip {
+    flex-shrink: 0;
+    border-radius: 999px;
+  }
+  .bn-root .top-viewbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .bn-root .viewbar-right {
+    width: 100%;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 6px 4px 2px;
+    margin-top: 4px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+    gap: 4px;
+  }
+  .bn-root .viewbar-right::-webkit-scrollbar {
+    display: none;
+  }
+  .bn-root .viewbar-right .stats-pill,
+  .bn-root .viewbar-right .save-label,
+  .bn-root .viewbar-right .m-btn {
+    flex-shrink: 0;
+    min-height: 26px;
+    font-size: 0.68rem;
+    padding: 2px 6px;
+    gap: 3px;
+  }
+}
+
+
+/* Estadísticas y estado de guardado alineados junto a Timeline en .viewbar-left */
+.bn-root .viewbar-left .stats-pill,
+.bn-root .viewbar-left .save-label {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.73rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.bn-root .viewbar-left .save-label {
+  color: var(--text);
+}
+
+@media (max-width: 768px) {
+  .bn-root .viewbar-left .v-btn + .stats-pill {
+    margin-left: 2px;
+  }
+}
+
+
+@media (max-width: 768px) {
+  .bn-root .doc-meta-strip {
+    flex-direction: row;
+  }
+  .bn-root .doc-meta-strip > .doc-right-modes {
+    order: 10;
+    border-top: none;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+    padding-top: 2px;
+    padding-bottom: 6px;
+    margin-top: 2px;
+    margin-bottom: 2px;
+  }
+}
+
+
+/* Centrado limpio de .viewbar-left en móvil y escritorio */
+.bn-root .viewbar-left {
+  justify-content: center;
+}
+
+@media (max-width: 768px) {
+  .bn-root .viewbar-left {
+    width: 100%;
+    justify-content: center;
+  }
+}
+
+
+/* Móvil: fila de acciones (Adjuntar..papelera) colocada debajo de Editar/Dividido/Vista */
+@media (max-width: 768px) {
+  .bn-root .doc-meta-strip > .doc-right-modes {
+    order: 1;
+    width: 100%;
+    justify-content: center;
+    border-top: none;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+    padding-top: 2px;
+    padding-bottom: 6px;
+    margin-top: 2px;
+    margin-bottom: 2px;
+  }
+  .bn-root .doc-meta-strip > :not(.doc-right-modes) {
+    order: 2;
+  }
+}
+
+
+/* Orden móvil: metadatos -> Editar/Dividido/Vista (equitativos) -> Adjuntar..papelera */
+@media (max-width: 768px) {
+  .bn-root .doc-meta-strip > :not(.doc-right-modes) {
+    order: 1;
+  }
+  .bn-root .doc-meta-strip > .doc-right-modes {
+    order: 2;
+    display: flex;
+    width: 100%;
+    justify-content: stretch;
+    align-items: stretch;
+    gap: 6px;
+    border-top: none;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+    padding-top: 2px;
+    padding-bottom: 6px;
+    margin-top: 2px;
+    margin-bottom: 2px;
+  }
+  .bn-root .doc-meta-strip > .doc-right-modes .m-btn {
+    flex: 1 1 0;
+    min-width: 0;
+    justify-content: center;
+    text-align: center;
+  }
+  .bn-root .doc-meta-strip > .viewbar-right {
+    order: 3;
+  }
+}
+
+
+/* Modo Editar hasta el final y modo Dividido 50% / 50% */
+.bn-root .edit-pane,
+.bn-root .preview-pane {
+  min-height: 0;
+  min-width: 0;
+}
+
+.bn-root .edit-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  height: 100%;
+}
+
+.bn-root .doc-textarea {
+  flex: 1 1 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.bn-root .editor-split:has(.preview-pane) > .edit-pane,
+.bn-root .editor-split:has(.preview-pane) > .preview-pane {
+  flex: 1 1 50%;
+  min-height: 0;
+}
+
+@media (max-width: 768px) {
+  .bn-root .col-main {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .bn-root .editor-split {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .bn-root .editor-split > .edit-pane {
+    flex: 1 1 0;
+    width: 100%;
+    height: 100%;
+    max-height: 100%;
+    min-height: 0;
+  }
+  .bn-root .editor-split:has(.preview-pane) > .edit-pane,
+  .bn-root .editor-split:has(.preview-pane) > .preview-pane {
+    flex: 0 0 50%;
+    width: 100%;
+    height: 50%;
+    max-height: 50%;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .bn-root .editor-split:has(.preview-pane) > .edit-pane .doc-textarea {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    overflow-y: auto;
+  }
+  .bn-root .editor-split:has(.preview-pane) > .preview-pane {
+    overflow-y: auto;
+  }
+}
+
+/* Escritorio (> 768px): evitar que Verificada salte sola sin foco */
+@media (min-width: 769px) {
+  .bn-root:not(.focus-on) .doc-meta-strip {
+    gap: 6px;
+    padding: 6px 12px;
+  }
+  .bn-root:not(.focus-on) .doc-meta-strip .meta-select,
+  .bn-root:not(.focus-on) .doc-meta-strip .meta-date {
+    font-size: 0.75rem;
+    padding: 3px 6px;
+    max-width: 138px;
+  }
+  .bn-root:not(.focus-on) .doc-meta-strip .check-inline {
+    font-size: 0.75rem;
+    gap: 3px;
+    white-space: nowrap;
+  }
+  .bn-root:not(.focus-on) .doc-right-modes {
+    gap: 4px;
+  }
+  .bn-root:not(.focus-on) .doc-right-modes .m-btn {
+    padding: 3px 8px;
+    font-size: 0.74rem;
+  }
+}
+
+
+/* Escritorio (> 768px): centrar fila de acciones con y sin foco */
+@media (min-width: 769px) {
+  .bn-root .viewbar-right,
+  .bn-root.focus-on .viewbar-right {
+    justify-content: center;
+  }
+}
+
+
+/* Escritorio (> 768px): enfoque porcentual/flex para evitar saltos de Verificada y centrar filas */
+@media (min-width: 769px) {
+  .bn-root .top-viewbar,
+  .bn-root .doc-meta-strip,
+  .bn-root .viewbar-right,
+  .bn-root .doc-right-modes {
+    width: 100%;
+    min-width: 0;
+  }
+  .bn-root:not(.focus-on) .doc-meta-strip {
+    justify-content: center;
+    flex-wrap: nowrap;
+    gap: 1%;
+    padding: 0.45rem 1.5%;
+  }
+  .bn-root:not(.focus-on) .doc-meta-strip .meta-select,
+  .bn-root:not(.focus-on) .doc-meta-strip .meta-date {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+    width: auto;
+  }
+  .bn-root:not(.focus-on) .doc-meta-strip .check-inline {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+  .bn-root:not(.focus-on) .doc-right-modes {
+    flex: 0 1 auto;
+    width: auto;
+    justify-content: center;
+    gap: 0.35rem;
+  }
+  .bn-root .viewbar-right,
+  .bn-root.focus-on .viewbar-right {
+    justify-content: center;
+    flex-wrap: wrap;
+  }
+}
+
+
+/* Escritorio (> 768px): centrar línea superior de vistas/estadísticas con y sin foco */
+@media (min-width: 769px) {
+  .bn-root .top-viewbar,
+  .bn-root.focus-on .top-viewbar {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+  }
+  .bn-root .top-viewbar .viewbar-left,
+  .bn-root.focus-on .top-viewbar .viewbar-left {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    flex-wrap: wrap;
+    width: 100%;
+    max-width: 100%;
+    margin-left: 0;
+    margin-right: 0;
+    gap: 0.45rem;
+  }
+}
+
+
+/* Escritorio (> 768px): evitar que se recorten botones/selects antes de Dividido */
+@media (min-width: 769px) {
+  .bn-root .doc-meta-strip {
+    justify-content: center;
+    flex-wrap: wrap;
+    width: 100%;
+    gap: 0.45rem 0.6rem;
+    padding: 0.45rem 1.5%;
+  }
+  .bn-root .doc-meta-strip .doc-right-modes {
+    flex: 0 0 auto;
+    width: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+  }
+  .bn-root .doc-meta-strip .doc-right-modes .m-btn {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+  .bn-root .doc-meta-strip .meta-select {
+    flex: 1 1 8rem;
+    min-width: 7.5rem;
+    max-width: 100%;
+    width: auto;
+  }
+  .bn-root .doc-meta-strip .meta-date {
+    flex: 0 1 auto;
+    min-width: fit-content;
+    max-width: 100%;
+    width: auto;
+  }
+  .bn-root .doc-meta-strip .check-inline {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+}
+
+
+/* === GUARDADO ARRIBA A LA DERECHA EN ESCRITORIO Y MÓVIL === */
+.workspace-main > header,
+.editor-shell > header,
+header:has(> .viewbar-left) {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: flex-start !important;
+  justify-content: space-between !important;
+  flex-wrap: nowrap !important;
+  gap: 8px !important;
+}
+header > .viewbar-left {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+}
+header > .save-label {
+  margin-left: auto !important;
+  align-self: flex-start !important;
+  flex: 0 0 auto !important;
+  white-space: nowrap !important;
+  order: 99 !important;
+}
+
+
+
+@media (max-width: 768px) {
+  header:has(> .viewbar-right-meta) .viewbar-left {
+    gap: 4px !important;
+  }
+  header:has(> .viewbar-right-meta) .viewbar-left .m-back,
+  header:has(> .viewbar-right-meta) .viewbar-left .v-btn {
+    padding: 4px 6px !important;
+    font-size: 0.72rem !important;
+    line-height: 1.15 !important;
+  }
+}
+
+/* === EN MÓVIL: RECUENTO DE PALABRAS/MINUTOS DEBAJO DE GUARDADO === */
+@media (max-width: 768px) {
+  header:has(> .viewbar-right-meta) .viewbar-left .stats-pill,
+  header:has(> .viewbar-right-meta) .viewbar-left .mobile-stats-below {
+    display: none !important;
+  }
+  header > .viewbar-right-meta {
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: flex-end !important;
+    gap: 4px !important;
+    margin-left: auto !important;
+  }
+}
+@media (min-width: 769px) {
+  header > .viewbar-right-meta {
+    flex-direction: row !important;
+    align-items: center !important;
+    gap: 6px !important;
+  }
+  header > .viewbar-right-meta .stats-pill {
+    order: -1 !important;
+  }
+}
+
 </style>
