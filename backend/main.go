@@ -144,7 +144,15 @@ distFS, err := fs.Sub(embeddedDist, "dist")
 if err != nil {
 log.Fatal(err)
 }
-fileServer := http.FileServer(http.FS(distFS))
+rawFileServer := http.FileServer(http.FS(distFS))
+    fileServer := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        if r.URL.Path == "/" || strings.HasSuffix(r.URL.Path, ".html") {
+            w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+            w.Header().Set("Pragma", "no-cache")
+            w.Header().Set("Expires", "0")
+        }
+        rawFileServer.ServeHTTP(w, r)
+    })
 mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 path := strings.TrimPrefix(r.URL.Path, "/")
 if path != "" {
@@ -1031,21 +1039,67 @@ return 1
 return 0
 }
 
+func collectDescendantPageIDs(rootID int64) ([]int64, bool, error) {
+    allIDs := []int64{rootID}
+    seen := map[int64]bool{rootID: true}
+    queue := []int64{rootID}
+    hasLocked := false
+
+    var rootLocked int
+    if err := db.QueryRow("SELECT COALESCE(locked, 0) FROM pages WHERE id=?", rootID).Scan(&rootLocked); err == nil && rootLocked == 1 {
+        hasLocked = true
+    }
+
+    for len(queue) > 0 {
+        cur := queue[0]
+        queue = queue[1:]
+        rows, err := db.Query("SELECT id, COALESCE(locked, 0) FROM pages WHERE parent_id=?", cur)
+        if err != nil {
+            return nil, hasLocked, err
+        }
+        for rows.Next() {
+            var childID int64
+            var childLocked int
+            if err := rows.Scan(&childID, &childLocked); err == nil && !seen[childID] {
+                seen[childID] = true
+                allIDs = append(allIDs, childID)
+                queue = append(queue, childID)
+                if childLocked == 1 {
+                    hasLocked = true
+                }
+            }
+        }
+        rows.Close()
+    }
+    return allIDs, hasLocked, nil
+}
+
 func handleDeletePage(w http.ResponseWriter, r *http.Request) {
-id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-if err != nil {
-http.Error(w, "ID inválido", http.StatusBadRequest)
-return
-}
-_, _ = db.Exec("UPDATE pages SET parent_id=NULL WHERE parent_id=?", id)
-_, err = db.Exec("DELETE FROM pages WHERE id=?", id)
-if err != nil {
-http.Error(w, err.Error(), http.StatusInternalServerError)
-return
-}
-go cleanupOrphanUploads()
-	dispatchCallbacks("page.deleted", map[string]any{"id": id})
-w.WriteHeader(http.StatusNoContent)
+    id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+    if err != nil {
+        http.Error(w, "ID invalido", http.StatusBadRequest)
+        return
+    }
+    idsToDelete, hasLocked, err := collectDescendantPageIDs(id)
+    if err != nil {
+        http.Error(w, err.Error(), http.StatusInternalServerError)
+        return
+    }
+    if hasLocked {
+        http.Error(w, "El nodo o alguno de sus descendientes tiene el candado cerrado", http.StatusLocked)
+        return
+    }
+    for i := len(idsToDelete) - 1; i >= 0; i-- {
+        if _, err := db.Exec("DELETE FROM pages WHERE id=?", idsToDelete[i]); err != nil {
+            http.Error(w, err.Error(), http.StatusInternalServerError)
+            return
+        }
+    }
+    go cleanupOrphanUploads()
+    for _, delID := range idsToDelete {
+        dispatchCallbacks("page.deleted", map[string]any{"id": delID})
+    }
+    w.WriteHeader(http.StatusNoContent)
 }
 
 func handleListCallbacks(w http.ResponseWriter, r *http.Request) {

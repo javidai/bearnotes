@@ -966,18 +966,52 @@ const bulkDuplicatePages = async () => {
 const bulkDeletePages = async () => {
   const ids = [...selectedPageIds.value]
   if (!ids.length) return
-  if (!confirm(`¿Eliminar ${ids.length} página(s) seleccionada(s)?`)) return
-  saveStatus.value = `Eliminando ${ids.length}...`
+
+  const branchMap = new Map()
   for (const id of ids) {
-    await api(`/api/pages/${id}`, { method: 'DELETE' })
-    delete histories.value[id]
-    if (activePage.value && Number(activePage.value.id) === Number(id)) {
-      activePage.value = null
+    const root = pages.value.find(x => Number(x.id) === Number(id))
+    if (root) branchMap.set(Number(root.id), root)
+    for (const d of getDescendantPages(id)) {
+      branchMap.set(Number(d.id), d)
     }
   }
+  const allAffected = [...branchMap.values()]
+  const lockedNodes = allAffected.filter(n => isNodeLocked(n))
+  if (lockedNodes.length > 0) {
+    const names = lockedNodes.map(n => `• ${n.title || 'Sin título'}`).join('\n')
+    alert(`No se puede completar el borrado porque hay nodo(s) con el candado cerrado (🔒):\n\n${names}`)
+    return
+  }
+
+  const extraCount = Math.max(0, allAffected.length - ids.length)
+  const confirmMsg = extraCount > 0
+    ? `⚠️ Vas a eliminar ${ids.length} página(s) seleccionada(s) junto con ${extraCount} nodo(s) descendiente(s) (${allAffected.length} páginas en total).\n\n¿Confirmas la eliminación en cascada?`
+    : `¿Eliminar ${ids.length} página(s) seleccionada(s)?`
+
+  if (!confirm(confirmMsg)) return
+  saveStatus.value = `Eliminando ${allAffected.length}...`
+  const deletedIds = new Set(allAffected.map(n => Number(n.id)))
+  for (const id of ids) {
+    if (!pages.value.some(x => Number(x.id) === Number(id))) continue
+    await api(`/api/pages/${id}`, { method: 'DELETE' })
+  }
+  for (const id of deletedIds) {
+    delete histories.value[id]
+  }
+  const prevActive = activePage.value
+  const wasActiveDeleted = Boolean(prevActive && deletedIds.has(Number(prevActive.id)))
   saveStatus.value = 'Eliminadas'
   clearSelection()
   await loadPages()
+  if (wasActiveDeleted) {
+    const nextFocus = findFocusTargetAfterDelete(deletedIds, prevActive?.parent_id ?? null, prevActive?.space_id ?? null)
+    if (nextFocus) {
+      await openPage(nextFocus)
+    } else {
+      activePage.value = null
+      mobileTab.value = 'pages'
+    }
+  }
 }
 
 const showKeysModal = ref(false)
@@ -2961,18 +2995,103 @@ const hasAttachments = (page) => attachmentCount(page) > 0
 const triggerImport = () => fileInputRef.value?.click()
 
 
-const deletePageById = async (pageId) => {
-  if (!pageId || !confirm('¿Eliminar esta página?')) return
-  await api(`/api/pages/${pageId}`, { method: 'DELETE' })
-  delete histories.value[pageId]
-  if (activePage.value?.id === pageId) {
-    activePage.value = null
-    mobileTab.value = 'pages'
+const getDescendantPages = (rootId) => {
+  if (!rootId || !Array.isArray(pages.value)) return []
+  const result = []
+  const seen = new Set([String(rootId)])
+  const queue = [String(rootId)]
+  while (queue.length > 0) {
+    const curId = queue.shift()
+    for (const item of pages.value) {
+      if (!item) continue
+      const itemId = String(item.id)
+      const parentId = item.parent_id !== null && item.parent_id !== undefined ? String(item.parent_id) : ''
+      if (parentId === curId && !seen.has(itemId)) {
+        seen.add(itemId)
+        result.push(item)
+        queue.push(itemId)
+      }
+    }
   }
-  pageContext.value.open = false
-  await loadPages()
+  return result
 }
 
+const findFocusTargetAfterDelete = (deletedIds, preferredParentId = null, preferredSpaceId = null) => {
+  if (!Array.isArray(pages.value) || pages.value.length === 0) return null
+  const remaining = pages.value.filter(p => p && !deletedIds.has(Number(p.id)))
+  if (!remaining.length) return null
+
+  const byId = new Map(remaining.map(p => [Number(p.id), p]))
+
+  // 1. Subir por la cadena de ancestros hasta encontrar el primer nodo padre superviviente
+  let curParentId = preferredParentId !== null && preferredParentId !== undefined ? Number(preferredParentId) : null
+  const visited = new Set()
+  while (curParentId && !visited.has(curParentId)) {
+    visited.add(curParentId)
+    if (byId.has(curParentId)) return byId.get(curParentId)
+    const orig = pages.value.find(p => p && Number(p.id) === curParentId)
+    curParentId = orig && orig.parent_id !== null && orig.parent_id !== undefined ? Number(orig.parent_id) : null
+  }
+
+  // 2. Si no tenia padre superviviente, buscar el primer nodo raiz (padre) en su mismo espacio o activo
+  const targetSpace = preferredSpaceId !== null && preferredSpaceId !== undefined
+    ? Number(preferredSpaceId)
+    : (activeSpaceId.value !== 'all' ? Number(activeSpaceId.value) : null)
+
+  const sameSpaceRoots = remaining.filter(p => !p.parent_id && (targetSpace === null || Number(p.space_id) === targetSpace))
+  if (sameSpaceRoots.length > 0) return sameSpaceRoots[0]
+
+  const anyRoots = remaining.filter(p => !p.parent_id)
+  if (anyRoots.length > 0) return anyRoots[0]
+
+  return remaining[0]
+}
+
+const deletePageById = async (pageId) => {
+  if (!pageId) return
+  const target = Array.isArray(pages.value) ? pages.value.find(x => Number(x.id) === Number(pageId)) : null
+  const preferredParentId = target?.parent_id ?? null
+  const preferredSpaceId = target?.space_id ?? null
+  const descendants = getDescendantPages(pageId)
+  const branch = target ? [target, ...descendants] : descendants
+
+  const lockedNodes = branch.filter(n => isNodeLocked(n))
+  if (lockedNodes.length > 0) {
+    const names = lockedNodes.map(n => `• ${n.title || 'Sin título'}`).join('\n')
+    alert(`No se puede eliminar porque hay nodo(s) con el candado cerrado (🔒):\n\n${names}\n\nAbre primero su candado si deseas eliminar esta rama.`)
+    return
+  }
+
+  const title = target?.title || 'esta página'
+  let msg = `¿Eliminar "${title}"?`
+  if (descendants.length > 0) {
+    const preview = descendants.slice(0, 6).map(d => `• ${d.title || 'Sin título'}`).join('\n')
+    const extra = descendants.length > 6 ? `\n... y ${descendants.length - 6} más` : ''
+    msg = `⚠️ "${title}" tiene ${descendants.length} nodo(s) dependiente(s) (hijos/nietos):\n\n${preview}${extra}\n\nAl eliminar este nodo se eliminarán también TODOS sus descendientes.\n\n¿Deseas continuar y eliminar toda la rama?`
+  }
+
+  if (!confirm(msg)) return
+
+  await api(`/api/pages/${pageId}`, { method: 'DELETE' })
+  const deletedIds = new Set(branch.map(n => Number(n.id)))
+  deletedIds.add(Number(pageId))
+  for (const id of deletedIds) {
+    delete histories.value[id]
+  }
+  const wasActiveDeleted = Boolean(activePage.value && deletedIds.has(Number(activePage.value.id)))
+  pageContext.value.open = false
+  await loadPages()
+
+  if (wasActiveDeleted) {
+    const nextFocus = findFocusTargetAfterDelete(deletedIds, preferredParentId, preferredSpaceId)
+    if (nextFocus) {
+      await openPage(nextFocus)
+    } else {
+      activePage.value = null
+      mobileTab.value = 'pages'
+    }
+  }
+}
 const deletePage = async () => {
   if (!activePage.value) return
   await deletePageById(activePage.value.id)
