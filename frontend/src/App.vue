@@ -16,7 +16,7 @@ import { marked } from 'marked'
 marked.setOptions({ breaks: true, gfm: true })
 
 const spaces = ref([])
-const activeSpaceId = ref('all')
+const activeSpaceId = ref('9')
 const pages = ref([])
 const defaultQuickTemplates = [
   {
@@ -532,7 +532,8 @@ const searchQuery = ref('')
 const selectedTag = ref('')
 
 const workspaceView = ref('doc')
-const editorMode = ref('split')
+const editorMode = ref('preview')
+const manualModeLock = ref(false)
 const focusMode = ref(false)
 const pasitOpen = ref(false)
 const pasitBoardRef = ref(null)
@@ -805,7 +806,7 @@ const filteredSpaces = computed(() => {
   if (!q) return list
   return list.filter(sp => `${sp.icon || ''} ${sp.name || ''}`.toLowerCase().includes(q))
 })
-const sidebarPagesExpanded = ref(false)
+const sidebarPagesExpanded = ref(true)
 const sidebarTagsExpanded = ref(false)
 const sidebarTemplatesExpanded = ref(false)
 
@@ -1091,7 +1092,6 @@ const undoEdit = async () => {
   activePage.value.content = prev.content
   tableMenuOpen.value = false
   scheduleSave()
-  if (editorMode.value === 'preview') editorMode.value = 'edit'
   await nextTick()
   if (el) {
     el.focus()
@@ -1114,7 +1114,6 @@ const redoEdit = async () => {
   activePage.value.content = next.content
   tableMenuOpen.value = false
   scheduleSave()
-  if (editorMode.value === 'preview') editorMode.value = 'edit'
   await nextTick()
   if (el) {
     el.focus()
@@ -1255,6 +1254,12 @@ const loadSpaces = async () => {
       copyTargetSpaceId.value = spaces.value[0].id
     }
   }
+  if (Array.isArray(spaces.value) && spaces.value.length) {
+    const inf = spaces.value.find(s => Number(s.id) === 9 || String(s.name || '').toLowerCase().includes('informes villagarc'))
+    if (inf && (String(activeSpaceId.value) === '9' || String(activeSpaceId.value) === 'all')) {
+      activeSpaceId.value = inf.id
+    }
+  }
 }
 
 
@@ -1296,9 +1301,6 @@ const loadPages = async () => {
     activePage.value = { ...pages.value[0] }
     getHist(activePage.value.id)
   }
-  if (activePage.value && (activePage.value.verified || activePage.value.status === 'done')) {
-    editorMode.value = 'preview'
-  }
 }
 
 const treePages = computed(() => {
@@ -1307,7 +1309,18 @@ const treePages = computed(() => {
     return list.map(p => ({ ...p, depth: 0 }))
   }
   const byId = new Map(list.map(p => [p.id, p]))
-  const childrenMap = new Map()
+  const parseSubpageSortTs = (pg) => {
+  const txt = `${pg?.title || ''} ${pg?.content || ''}`
+  const m = txt.match(/(\d{2})\/(\d{2})\/(\d{4})(?:[\s·T]+(\d{2}):(\d{2}))?/)
+  if (m) {
+    const [, d, mo, y, hh = '00', mm = '00'] = m
+    const t = Date.parse(`${y}-${mo}-${d}T${hh}:${mm}:00`)
+    if (!Number.isNaN(t)) return t
+  }
+  const ts = Date.parse(pg?.updated_at || pg?.created_at || '')
+  return Number.isNaN(ts) ? 0 : ts
+}
+    const childrenMap = new Map()
   const roots = []
 
   for (const p of list) {
@@ -1400,11 +1413,137 @@ const createPage = async (presetStatus = 'todo', presetDue = '', parentId = null
   editorRef.value?.focus()
 }
 
-const openPage = (p) => {
+
+const collapsedSubpageIds = ref([])
+const manuallyExpandedSubpageIds = ref([])
+
+const pageHasSubpages = (pageId) => {
+  if (!pageId || !Array.isArray(pages.value)) return false
+  return pages.value.some(x => x && x.id !== pageId && String(x.parent_id) === String(pageId))
+}
+
+const syncSubpageCollapseState = () => {
+  if (!Array.isArray(pages.value)) return
+  const activeParentIds = []
+  const seen = new Set()
+  for (const item of pages.value) {
+    if (!item || !item.parent_id || item.id === item.parent_id) continue
+    const pid = item.parent_id
+    if (pageHasSubpages(pid) && !seen.has(pid)) {
+      seen.add(pid)
+      activeParentIds.push(pid)
+    }
+  }
+  manuallyExpandedSubpageIds.value = manuallyExpandedSubpageIds.value.filter(id => activeParentIds.includes(id))
+  collapsedSubpageIds.value = activeParentIds.filter(id => !manuallyExpandedSubpageIds.value.includes(id))
+}
+
+const isSubpageGroupCollapsed = (pageId) => {
+  if (!pageHasSubpages(pageId)) return false
+  return !manuallyExpandedSubpageIds.value.includes(pageId)
+}
+
+const toggleSubpageGroup = (pageId) => {
+  if (!pageId || !pageHasSubpages(pageId)) return
+  if (manuallyExpandedSubpageIds.value.includes(pageId)) {
+    manuallyExpandedSubpageIds.value = manuallyExpandedSubpageIds.value.filter(id => id !== pageId)
+    if (!collapsedSubpageIds.value.includes(pageId)) {
+      collapsedSubpageIds.value = [...collapsedSubpageIds.value, pageId]
+    }
+  } else {
+    manuallyExpandedSubpageIds.value = [...manuallyExpandedSubpageIds.value, pageId]
+    collapsedSubpageIds.value = collapsedSubpageIds.value.filter(id => id !== pageId)
+  }
+}
+
+const isPageHiddenByCollapse = (pg) => {
+  if (!pg || !pg.parent_id || !Array.isArray(pages.value)) return false
+  const byId = new Map(pages.value.map(x => [String(x.id), x]))
+  let curParentId = String(pg.parent_id)
+  const seen = new Set()
+  while (curParentId && !seen.has(curParentId)) {
+    const parentObj = byId.get(curParentId)
+    if (!parentObj || !pageHasSubpages(parentObj.id)) break
+    if (isSubpageGroupCollapsed(parentObj.id)) return true
+    seen.add(curParentId)
+    curParentId = parentObj.parent_id ? String(parentObj.parent_id) : ''
+  }
+  return false
+}
+
+if (typeof watch === 'function') {
+  watch(pages, () => {
+    syncSubpageCollapseState()
+  }, { deep: true, immediate: true })
+}
+
+
+const getDirectSubpages = (pageId) => {
+  if (!pageId || !Array.isArray(pages.value)) return []
+  return pages.value.filter(x => x && x.parent_id === pageId)
+}
+const onSubpageSelectChange = (e) => {
+  const val = e?.target?.value
+  if (!val) return
+  const target = pages.value.find(x => String(x.id) === String(val))
+  if (target) openPage(target)
+  e.target.value = ''
+}
+
+
+
+
+
+const notionSubpagesForActive = () => {
+  const cur = activePage.value
+  if (!cur || cur.id === null || cur.id === undefined || !Array.isArray(pages.value)) return []
+  const pid = String(cur.id).trim()
+  const direct = pages.value.filter(
+    item => item && String(item.id).trim() !== pid && String(item.parent_id ?? '').trim() === pid
+  )
+  const ts = (pg) => {
+    const txt = `${pg?.title || ''} ${pg?.content || ''}`
+    const m = txt.match(/(\d{2})\/(\d{2})\/(\d{4})(?:[\s·T]+(\d{2}):(\d{2}))?/)
+    if (m) {
+      const [, d, mo, y, hh = '00', mm = '00'] = m
+      const t = Date.parse(`${y}-${mo}-${d}T${hh}:${mm}:00`)
+      if (!Number.isNaN(t)) return t
+    }
+    const raw = String(pg?.updated_at || pg?.created_at || '').trim()
+    if (raw) {
+      const t = Date.parse(raw.includes('T') ? raw : raw.replace(' ', 'T'))
+      if (!Number.isNaN(t)) return t
+    }
+    return 0
+  }
+  return [...direct].sort((a, b) => {
+    const diff = ts(b) - ts(a)
+    if (diff !== 0) return diff
+    return Number(b?.id || 0) - Number(a?.id || 0)
+  })
+}
+
+const subpageCountFor = (pageId) => {
+  if (pageId === null || pageId === undefined || !Array.isArray(pages.value)) return 0
+  const pid = String(pageId).trim()
+  return pages.value.filter(item => item && String(item.id).trim() !== pid && String(item.parent_id ?? '').trim() === pid).length
+}
+
+const getParentPageForActive = () => {
+  const cur = activePage.value
+  if (!cur || cur.parent_id === null || cur.parent_id === undefined || cur.parent_id === '') return null
+  if (!Array.isArray(pages.value)) return null
+  const pid = String(cur.parent_id).trim()
+  if (!pid || pid === String(cur.id).trim()) return null
+  return pages.value.find(item => item && String(item.id).trim() === pid) || null
+}
+
+const openPage = async (p) => {
   if (suppressNextClick) {
     suppressNextClick = false
     return
   }
+  const isSamePage = Boolean(activePage.value && p && Number(activePage.value.id) === Number(p.id))
   activePage.value = { ...p }
   if (p.space_id) targetSpaceId.value = p.space_id
   getHist(p.id)
@@ -1412,12 +1551,18 @@ const openPage = (p) => {
   pageContext.value.open = false
   zoneMenu.value.open = false
   workspaceView.value = 'doc'
-  if (p.status === 'done' || p.verified) {
+  if (!isSamePage) {
     editorMode.value = 'preview'
-  } else {
-    editorMode.value = 'split'
+    manualModeLock.value = false
   }
   mobileTab.value = 'editor'
+  if (p?.id && typeof api === 'function') {
+    api(`/api/pages/${p.id}`).then((fresh) => {
+      if (fresh && activePage.value && Number(activePage.value.id) === Number(fresh.id)) {
+        activePage.value = { ...activePage.value, ...fresh }
+      }
+    }).catch(() => {})
+  }
 }
 
 
@@ -2303,7 +2448,6 @@ const onZoneTouchStart = (e) => {
 const insertCustomTable = async (rows, cols) => {
   const el = editorRef.value
   if (!el || !activePage.value) return
-  if (editorMode.value === 'preview') editorMode.value = 'edit'
   await nextTick()
   const content = activePage.value.content
   const s = el.selectionStart ?? content.length
@@ -2328,7 +2472,6 @@ const applyFormatAction = async (action) => {
     tableMenuOpen.value = true
     return
   }
-  if (editorMode.value === 'preview') editorMode.value = 'edit'
   await nextTick()
 
   const content = activePage.value.content
@@ -2624,7 +2767,7 @@ const onWindowDrop = async (e) => {
   }
 }
 
-  onMounted(() => {
+  onMounted(async () => {
     pullTemplatesFromServer(true)
     document.addEventListener('visibilitychange', () => { if (!document.hidden) pullTemplatesFromServer(false) })
     window.addEventListener('focus', () => pullTemplatesFromServer(false))
@@ -2632,12 +2775,35 @@ const onWindowDrop = async (e) => {
       if (!document.hidden) pullTemplatesFromServer(false)
     }, 3000)
     spacesExpanded.value = false
-    sidebarPagesExpanded.value = false
+    sidebarPagesExpanded.value = true
     sidebarTagsExpanded.value = false
     sidebarTemplatesExpanded.value = false
     showNewSpaceIcons.value = false
     window.addEventListener('dragover', onWindowDragOver)
     window.addEventListener('drop', onWindowDrop)
+
+    const syncAsyncState = async (openFirstIfEmpty = false) => {
+      try {
+        await Promise.all([
+          typeof loadSpaces === 'function' ? loadSpaces() : Promise.resolve(),
+          typeof loadPages === 'function' ? loadPages() : Promise.resolve(),
+        ])
+        if (openFirstIfEmpty && !activePage.value && Array.isArray(pages.value) && pages.value.length > 0) {
+          const firstRoot = pages.value.find(pg => !pg.parent_id) || pages.value[0]
+          if (firstRoot) await openPage(firstRoot)
+        } else if (!manualModeLock.value && activePage.value && Array.isArray(pages.value)) {
+          const updated = pages.value.find(pg => Number(pg.id) === Number(activePage.value.id))
+          if (updated && updated.updated_at !== activePage.value.updated_at) {
+            activePage.value = { ...activePage.value, ...updated }
+          }
+        }
+      } catch (_) {}
+    }
+
+    await syncAsyncState(true)
+    setInterval(() => {
+      if (!document.hidden) void syncAsyncState(false)
+    }, 5000)
   })
 
 onBeforeUnmount(() => {
@@ -3712,7 +3878,7 @@ onBeforeUnmount(() => {
               @click="spaceSearchQuery = ''"
             >×</button>
           </div>
-          <button :class="['side-btn', activeSpaceId === 'all' ? 'active' : '']" @click="(async () => { activeSpaceId = 'all'; await loadPages(); mobileTab = 'pages' })()">
+          <button :class="['side-btn', activeSpaceId === 'all' ? 'active' : '']" @click="(async () => { activeSpaceId = 'all'; editorMode = 'preview'; manualModeLock = false; await loadPages(); mobileTab = 'pages' })()">
             <span>🌐 Todos los espacios</span>
           </button>
 
@@ -3760,7 +3926,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="space-main-btn"
-                @click="(async () => { activeSpaceId = sp.id; await loadPages(); mobileTab = 'pages' })()"
+                @click="(async () => { activeSpaceId = sp.id; sidebarPagesExpanded = true; editorMode = 'preview'; manualModeLock = false; await loadPages(); mobileTab = 'pages' })()"
               >
                 <span>{{ sp.icon }} {{ sp.name }}</span>
               </button>
@@ -3885,7 +4051,8 @@ onBeforeUnmount(() => {
             @touchstart="onPageTouchStart($event, p)"
             @touchend="cancelLongPress"
             @touchmove="cancelLongPress"
-          >
+          
+            v-show="!isPageHiddenByCollapse(p)">
             <div class="page-item-row">
               <input
                 v-if="selectMode"
@@ -3908,10 +4075,11 @@ onBeforeUnmount(() => {
               <div class="page-item-title">
                 <span v-if="p.pinned">📌 </span>
                 <span v-if="p.depth > 0" class="sub-branch">↳ </span>
-                <span v-if="p.verified" title="Verificada">✅ </span><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')">📎<span class="attach-count-circle">{{ attachmentCount(p) }}</span></span>{{ p.title || 'Sin título' }}
+                <span v-if="p.verified" title="Verificada">✅ </span><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')">📎<span class="attach-count-circle">{{ attachmentCount(p) }}</span></span><span class="page-title-text">{{ p.title || 'Sin título' }}</span><sup v-if="subpageCountFor(p.id) > 0" class="subpage-count-sup" :title="subpageCountFor(p.id) + (subpageCountFor(p.id) === 1 ? ' subpágina' : ' subpáginas')">{{ subpageCountFor(p.id) }}</sup>
               </div>
 
-              <button
+              <button v-if="pageHasSubpages(p.id)" type="button" class="subpage-tri-btn" :title="isSubpageGroupCollapsed(p.id) ? 'Mostrar subpáginas' : 'Ocultar subpáginas'" @click.stop="toggleSubpageGroup(p.id)">{{ isSubpageGroupCollapsed(p.id) ? '▸' : '▾' }}</button>
+                <button
                 type="button"
                 class="subpage-plus"
                 title="Crear subpágina"
@@ -4061,7 +4229,7 @@ onBeforeUnmount(() => {
             <button class="m-back" @click="mobileTab = 'pages'" title="Ir a Principal">← 🏠 Principal</button>
             <button :class="['v-btn', workspaceView === 'doc' ? 'active' : '']" @click="workspaceView = 'doc'">📄 Doc</button>
             <button :class="['v-btn', workspaceView === 'base' ? 'active' : '']" @click="workspaceView = 'base'">🗃️ Base</button>
-            <button :class="['v-btn', workspaceView === 'kanban' ? 'active' : '']" @click="workspaceView = 'kanban'">📌 Kanban</button>
+            <button :class="['v-btn', workspaceView === 'kanban' ? 'active' : '']" @click="workspaceView = 'kanban'" style="display:inline-flex;align-items:center;gap:5px;"><svg width="15" height="15" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="flex-shrink:0;border-radius:2px;"><rect x="2" y="2" width="60" height="60" rx="6" fill="#E5E7EB"/><rect x="22" y="2" width="20" height="60" fill="#9CA3AF"/><path d="M2 8C2 4.68629 4.68629 2 8 2H22V14H2V8Z" fill="#FB7185"/><rect x="22" y="2" width="20" height="12" fill="#67E8F9"/><path d="M42 2H56C59.3137 2 62 4.68629 62 8V14H42V2Z" fill="#FCD34D"/><rect x="6" y="7" width="12" height="2.5" rx="1.25" fill="#FFFFFF"/><rect x="26" y="7" width="12" height="2.5" rx="1.25" fill="#FFFFFF"/><rect x="46" y="7" width="12" height="2.5" rx="1.25" fill="#FFFFFF"/><path d="M6 20H15L18 23V34H6V20Z" fill="#FBBF24"/><path d="M15 20V23H18L15 20Z" fill="#F59E0B"/><rect x="8.5" y="25.5" width="7" height="1.6" rx="0.8" fill="#D97706"/><rect x="8.5" y="29" width="5.5" height="1.6" rx="0.8" fill="#D97706"/><path d="M27 20H36L39 23V34H27V20Z" fill="#FBBF24"/><path d="M36 20V23H39L36 20Z" fill="#F59E0B"/><rect x="29.5" y="25.5" width="7" height="1.6" rx="0.8" fill="#D97706"/><rect x="29.5" y="29" width="5.5" height="1.6" rx="0.8" fill="#D97706"/><path d="M6 42H15L18 45V56H6V42Z" fill="#FBBF24"/><path d="M15 42V45H18L15 42Z" fill="#F59E0B"/><rect x="8.5" y="47.5" width="7" height="1.6" rx="0.8" fill="#D97706"/><rect x="8.5" y="51" width="5.5" height="1.6" rx="0.8" fill="#D97706"/><path d="M48 42H57L60 45V56H48V42Z" fill="#FBBF24"/><path d="M57 42V45H60L57 42Z" fill="#F59E0B"/><rect x="50.5" y="47.5" width="7" height="1.6" rx="0.8" fill="#D97706"/><rect x="50.5" y="51" width="5.5" height="1.6" rx="0.8" fill="#D97706"/></svg><span>Kanban</span></button>
             <button :class="['v-btn', workspaceView === 'calendar' ? 'active' : '']" @click="workspaceView = 'calendar'">📅 Calendario</button>
             <button :class="['v-btn', workspaceView === 'timeline' ? 'active' : '']" @click="workspaceView = 'timeline'">⏳ Timeline</button>
             </div>
@@ -4076,9 +4244,9 @@ onBeforeUnmount(() => {
           <template v-if="activePage">
             <div class="doc-meta-strip">
               <div class="doc-right-modes">
-                <button :class="['m-btn', editorMode === 'edit' ? 'active' : '']" @click="editorMode = 'edit'">Editar</button>
-                <button :class="['m-btn', editorMode === 'split' ? 'active' : '']" @click="editorMode = 'split'">Dividido</button>
-                <button :class="['m-btn', editorMode === 'preview' ? 'active' : '']" @click="editorMode = 'preview'">Vista</button>
+                <button :class="['m-btn', editorMode === 'edit' ? 'active' : '']" @click="editorMode = 'edit'; manualModeLock = true" >Editar</button>
+                <button :class="['m-btn', editorMode === 'split' ? 'active' : '']" @click="editorMode = 'split'; manualModeLock = true" >Dividido</button>
+                <button :class="['m-btn', editorMode === 'preview' ? 'active' : '']" @click="editorMode = 'preview'; manualModeLock = false" >Vista</button>
               </div>
               <select v-model="activePage.space_id" @change="savePageObj(activePage, { clearParent: true })" class="meta-select" title="Espacio actual">
                 <option v-for="s in spaces" :key="s.id" :value="s.id">{{ s.icon }} {{ s.name }}</option>
@@ -4185,6 +4353,69 @@ onBeforeUnmount(() => {
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'wrap', before: '`', after: '`', placeholder: 'codigo' })">`code`</button>
               <button type="button" class="fmt-chip" @mousedown.prevent @click="applyFormatAction({ type: 'wrap', before: '```text\n', after: '\n```', placeholder: 'codigo' })">```</button>
             </div>
+
+            <div v-if="activePage && getParentPageForActive()" class="go-parent-link-wrap">
+
+              <button
+
+                type="button"
+
+                class="go-parent-link-btn"
+
+                @mousedown.stop
+
+                @click.stop.prevent="openPage(getParentPageForActive()); editorMode = 'preview'; manualModeLock = false"
+
+              >
+
+                <span>↑</span>
+
+                <span>{{ getParentPageForActive().title || 'Padre' }}</span>
+
+              </button>
+
+            </div>
+
+            <div v-if="activePage && notionSubpagesForActive().length" class="notion-subpages-box">
+
+              <div class="notion-subpages-header">
+
+                <span>Subpáginas ({{ notionSubpagesForActive().length }})</span>
+
+              </div>
+
+              <div class="notion-subpages-grid">
+
+                <button
+
+                  v-for="sp in notionSubpagesForActive()"
+
+                  :key="'notion-sp-' + sp.id"
+
+                  type="button"
+
+                  class="notion-subpage-link"
+
+                  @mousedown.stop
+
+                  @click.stop.prevent="openPage(sp); editorMode = 'preview'; manualModeLock = false"
+
+                >
+
+                  <span class="notion-subpage-doc">📄</span>
+
+                  <span class="notion-subpage-name">{{ sp.title || 'Sin título' }}</span>
+
+                  <span class="notion-subpage-badge">{{ statusLabel(sp.status) }}</span>
+
+                </button>
+
+              </div>
+
+            </div>
+
+
+
 
             <div :class="['doc-split', `mode-${editorMode}`, { 'is-file-drop': isFileDraggingOver }]" @dragenter="onEditorDragEnter" @dragover="onEditorDragOver" @dragleave="onEditorDragLeave" @drop="onEditorDrop">
               <div v-if="editorMode !== 'preview'" class="edit-pane">
@@ -6715,6 +6946,322 @@ header > .save-label {
   header > .viewbar-right-meta .stats-pill {
     order: -1 !important;
   }
+}
+
+
+/* === CENTRAR TEXTO SELECCIONADO EN DESPLEGABLES DE METADATOS === */
+.meta-select {
+  text-align: center !important;
+  text-align-last: center !important;
+  padding-left: 18px !important;
+  padding-right: 18px !important;
+}
+.meta-select option {
+  text-align: left;
+}
+
+
+/* === MÓVIL: JUNTAR FILA FINAL DE ACCIONES CON LAS LÍNEAS SUPERIORES === */
+@media (max-width: 768px) {
+  .doc-meta-strip {
+    border-bottom: none !important;
+    padding-bottom: 4px !important;
+    margin-bottom: 0 !important;
+    gap: 6px !important;
+  }
+  .doc-meta-strip + *,
+  .doc-action-bar,
+  .doc-actions-row,
+  .editor-actions-bar {
+    margin-top: 0 !important;
+    padding-top: 2px !important;
+    border-top: none !important;
+  }
+}
+
+
+/* === ICONO DE PAPELERA EN ROJO === */
+.m-btn.danger-action,
+.m-btn.danger-action svg,
+.m-btn.danger-action span,
+.m-btn.danger-action i,
+button.danger-action,
+button.danger-action svg,
+button[title*="Eliminar" i] svg,
+button[aria-label*="Eliminar" i] svg,
+button[title*="Borrar" i] svg,
+button[aria-label*="Borrar" i] svg {
+  color: #ef4444 !important;
+  stroke: #ef4444 !important;
+}
+.m-btn.danger-action:hover,
+.m-btn.danger-action:hover svg,
+button.danger-action:hover,
+button.danger-action:hover svg {
+  color: #f87171 !important;
+  stroke: #f87171 !important;
+}
+
+
+/* === PASTILLA COMPLETA DE PAPELERA CON EL MISMO ROJO DE VISTA === */
+.m-btn.danger-action,
+button.danger-action,
+button[title*="Eliminar" i],
+button[aria-label*="Eliminar" i],
+button[title*="Borrar" i],
+button[aria-label*="Borrar" i] {
+  background-color: var(--accent) !important;
+  border-color: var(--accent) !important;
+  color: #ffffff !important;
+  opacity: 1 !important;
+}
+.m-btn.danger-action svg,
+.m-btn.danger-action span,
+.m-btn.danger-action i,
+button.danger-action svg,
+button.danger-action span,
+button.danger-action i,
+button[title*="Eliminar" i] svg,
+button[aria-label*="Eliminar" i] svg,
+button[title*="Borrar" i] svg,
+button[aria-label*="Borrar" i] svg {
+  color: #ffffff !important;
+  stroke: #ffffff !important;
+}
+.m-btn.danger-action:hover,
+button.danger-action:hover,
+button[title*="Eliminar" i]:hover,
+button[aria-label*="Eliminar" i]:hover,
+button[title*="Borrar" i]:hover,
+button[aria-label*="Borrar" i]:hover {
+  background-color: var(--accent) !important;
+  border-color: var(--accent) !important;
+  color: #ffffff !important;
+  filter: brightness(1.08);
+}
+
+
+/* === SUBPÁGINAS MÁS COMPRENSIBLES Y LEGIBLES === */
+.page-item.is-subpage,
+.page-item:has(.sub-branch) {
+  margin-left: 14px !important;
+  padding-left: 10px !important;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 55%, var(--border)) !important;
+  background: color-mix(in srgb, var(--bg-2) 65%, transparent) !important;
+  border-radius: 0 7px 7px 0 !important;
+}
+.page-item:has(.sub-branch) .page-item-title {
+  white-space: normal !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  display: -webkit-box !important;
+  -webkit-line-clamp: 2 !important;
+  -webkit-box-orient: vertical !important;
+  overflow: hidden !important;
+  line-height: 1.28 !important;
+  font-size: 0.84rem !important;
+}
+.page-item:has(.sub-branch) .sub-branch {
+  color: var(--accent) !important;
+  font-weight: 800 !important;
+  margin-right: 4px !important;
+  flex-shrink: 0 !important;
+}
+.page-item:has(.sub-branch) .page-item-meta {
+  padding-left: 12px !important;
+  gap: 6px !important;
+  align-items: center !important;
+}
+
+
+.subpage-toggle:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+
+.subpage-dropdown:hover,
+.subpage-dropdown:focus {
+  border-color: var(--accent);
+  color: var(--accent);
+  outline: none;
+}
+
+
+.subpage-dropdown:hover,
+.subpage-dropdown:focus {
+  border-color: var(--accent);
+  color: var(--accent);
+  outline: none;
+}
+
+
+/* === TRIÁNGULO MÍNIMO PARA OCULTAR / MOSTRAR SUBPÁGINAS === */
+.subpage-tri-btn {
+  width: 18px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  border-radius: 4px;
+}
+.subpage-tri-btn:hover {
+  color: var(--text);
+  background: var(--bg-1);
+}
+
+
+/* === BLOQUE DE SUBPÁGINAS ESTILO NOTION === */
+.notion-subpages-box {
+  margin: 10px 16px 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-2) 82%, transparent);
+}
+.notion-subpages-header {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+.notion-subpages-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.notion-subpage-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--bg-1);
+  color: var(--text);
+  font-size: 0.84rem;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.notion-subpage-link:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.notion-subpage-doc {
+  flex-shrink: 0;
+  font-size: 0.9rem;
+}
+.notion-subpage-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+  text-underline-offset: 2px;
+}
+.notion-subpage-badge {
+  flex-shrink: 0;
+  font-size: 0.7rem;
+  color: var(--muted);
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg-2);
+}
+
+
+/* === ENLACE PARA VOLVER AL PADRE EN SUBPÁGINAS === */
+.go-parent-link-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 8px 16px 2px;
+}
+.go-parent-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.go-parent-link-btn:hover {
+  background: var(--accent-soft);
+}
+
+
+
+
+/* === CUADRO DE SUBPÁGINAS DEBAJO DEL TEXTO DE ENCABEZADO === */
+.notion-subpages-box {
+  margin: 14px 16px 4px !important; flex-shrink: 0;
+}
+
+
+/* === SUPERÍNDICE DE SUBPÁGINAS AL FINAL DEL TÍTULO DEL PADRE === */
+.page-item-title {
+  display: flex !important;
+  align-items: center !important;
+  min-width: 0 !important;
+  overflow: visible !important;
+}
+.page-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.subpage-count-sup {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 4px;
+  margin-top: -6px;
+  padding: 0 5px;
+  height: 15px;
+  min-width: 15px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  background: rgba(244, 63, 94, 0.22);
+  color: #fda4af;
+  border: 1px solid rgba(244, 63, 94, 0.45);
+}
+
+/* === MODO VISTA POR DEFECTO SIEMPRE RENDERIZADO === */
+.doc-split.mode-preview .edit-pane {
+  display: none !important;
+}
+.doc-split.mode-preview .preview-pane {
+  display: block !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  flex: 1 1 100% !important;
 }
 
 </style>
