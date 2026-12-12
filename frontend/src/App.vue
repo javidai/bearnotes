@@ -779,6 +779,19 @@ const stopPasitDrag = () => {
 }
 
 const mobileTab = ref('pages')
+if (typeof watch === 'function') {
+  watch(mobileTab, (tab) => {
+    if (tab === 'pages' && activePage.value?.id) {
+      syncTreeExpansionForTarget(activePage.value, null)
+      nextTick(() => {
+        const rowEl = document.querySelector(`.page-item[data-page-id="${activePage.value.id}"]`)
+        if (rowEl && typeof rowEl.scrollIntoView === 'function') {
+          rowEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+        }
+      })
+    }
+  })
+}
 
 const formatInlineMarkdown = (rawText) => {
   if (!rawText) return ''
@@ -1443,8 +1456,11 @@ const isSubpageGroupCollapsed = (pageId) => {
   return !manuallyExpandedSubpageIds.value.includes(pageId)
 }
 
+const autoExpandedSubpageIds = ref([])
+
 const toggleSubpageGroup = (pageId) => {
   if (!pageId || !pageHasSubpages(pageId)) return
+  autoExpandedSubpageIds.value = autoExpandedSubpageIds.value.filter(id => Number(id) !== Number(pageId))
   if (manuallyExpandedSubpageIds.value.includes(pageId)) {
     manuallyExpandedSubpageIds.value = manuallyExpandedSubpageIds.value.filter(id => id !== pageId)
     if (!collapsedSubpageIds.value.includes(pageId)) {
@@ -1453,6 +1469,42 @@ const toggleSubpageGroup = (pageId) => {
   } else {
     manuallyExpandedSubpageIds.value = [...manuallyExpandedSubpageIds.value, pageId]
     collapsedSubpageIds.value = collapsedSubpageIds.value.filter(id => id !== pageId)
+  }
+}
+
+const syncTreeExpansionForTarget = (targetPage, prevPage = null) => {
+  if (!targetPage || !Array.isArray(pages.value)) return
+  const byId = new Map(pages.value.map(x => [String(x.id), x]))
+
+  // Si venimos de una subpágina hacia su padre, contraer el padre si fue abierto automáticamente
+  if (prevPage && prevPage.parent_id && Number(prevPage.parent_id) === Number(targetPage.id)) {
+    const parentId = targetPage.id
+    if (autoExpandedSubpageIds.value.some(id => Number(id) === Number(parentId))) {
+      autoExpandedSubpageIds.value = autoExpandedSubpageIds.value.filter(id => Number(id) !== Number(parentId))
+      manuallyExpandedSubpageIds.value = manuallyExpandedSubpageIds.value.filter(id => Number(id) !== Number(parentId))
+      if (!collapsedSubpageIds.value.some(id => Number(id) === Number(parentId))) {
+        collapsedSubpageIds.value = [...collapsedSubpageIds.value, parentId]
+      }
+    }
+  }
+
+  // Si abrimos una subpágina/nieta, expandir toda su cadena de ancestros en el árbol izquierdo
+  let curParentId = targetPage.parent_id ? String(targetPage.parent_id) : ''
+  const seen = new Set()
+  while (curParentId && !seen.has(curParentId)) {
+    seen.add(curParentId)
+    const parentObj = byId.get(curParentId)
+    if (!parentObj) break
+    const pid = parentObj.id
+    const wasCollapsed = isSubpageGroupCollapsed(pid)
+    collapsedSubpageIds.value = collapsedSubpageIds.value.filter(id => Number(id) !== Number(pid))
+    if (!manuallyExpandedSubpageIds.value.some(id => Number(id) === Number(pid))) {
+      manuallyExpandedSubpageIds.value = [...manuallyExpandedSubpageIds.value, pid]
+      if (wasCollapsed && !autoExpandedSubpageIds.value.some(id => Number(id) === Number(pid))) {
+        autoExpandedSubpageIds.value = [...autoExpandedSubpageIds.value, pid]
+      }
+    }
+    curParentId = parentObj.parent_id ? String(parentObj.parent_id) : ''
   }
 }
 
@@ -1543,9 +1595,22 @@ const openPage = async (p) => {
     suppressNextClick = false
     return
   }
+  const prevPage = activePage.value ? { ...activePage.value } : null
   const isSamePage = Boolean(activePage.value && p && Number(activePage.value.id) === Number(p.id))
+  if (p?.space_id && String(activeSpaceId.value) !== 'all' && Number(activeSpaceId.value) !== Number(p.space_id)) {
+    activeSpaceId.value = p.space_id
+  }
+  syncTreeExpansionForTarget(p, prevPage)
   activePage.value = { ...p }
   if (p.space_id) targetSpaceId.value = p.space_id
+  if (typeof nextTick === 'function') {
+    nextTick(() => {
+      const rowEl = document.querySelector(`.page-item[data-page-id="${p.id}"]`)
+      if (rowEl && typeof rowEl.scrollIntoView === 'function') {
+        rowEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      }
+    })
+  }
   getHist(p.id)
   tableMenuOpen.value = false
   pageContext.value.open = false
@@ -1693,7 +1758,8 @@ const savePageObj = (p, opts = {}) => {
       start_date: p.start_date,
       due_date: p.due_date,
       verified: p.verified,
-      pinned: p.pinned
+      pinned: p.pinned,
+      locked: Boolean(p.locked)
     })
   })
   if (activePage.value && activePage.value.id === p.id) {
@@ -1706,6 +1772,7 @@ const savePageObj = (p, opts = {}) => {
     syncPageDatesEverywhere(p, p.start_date, p.due_date, updated)
     activePage.value.verified = updated.verified
     activePage.value.pinned = updated.pinned
+    activePage.value.locked = Boolean(updated.locked)
     activePage.value.tags = updated.tags
     activePage.value.updated_at = updated.updated_at
   }
@@ -2088,10 +2155,30 @@ const onContentInput = () => {
   scheduleSave()
 }
 
+const isNodeLocked = (pg) => {
+  if (!pg || pg.id == null) return false
+  const live = (pages.value || []).find(item => Number(item.id) === Number(pg.id))
+  return Boolean(live ? live.locked : pg.locked)
+}
+
+const toggleNodeLock = async (pg) => {
+  if (!pg || pg.id == null) return
+  const live = (pages.value || []).find(item => Number(item.id) === Number(pg.id)) || pg
+  const nextLocked = !Boolean(live.locked)
+  live.locked = nextLocked
+  if (activePage.value && Number(activePage.value.id) === Number(live.id)) {
+    activePage.value.locked = nextLocked
+  }
+  if (pageContext.value?.page && Number(pageContext.value.page.id) === Number(live.id)) {
+    pageContext.value.page.locked = nextLocked
+  }
+  await savePageObj(live)
+}
+
 const movePageHierarchy = async (sourceId, targetParentId) => {
   if (!sourceId || sourceId === targetParentId) return
   const src = pages.value.find(p => p.id === sourceId)
-  if (!src) return
+  if (!src || isNodeLocked(src)) return
   src.parent_id = targetParentId
   await savePageObj(src, { clearParent: targetParentId === null })
 }
@@ -2104,6 +2191,10 @@ let lastTouchKanbanCard = null
 let lastTouchKanbanBefore = true
 
 const onTouchHandleStart = (e, p) => {
+  if (isNodeLocked(p)) {
+    e.stopPropagation()
+    return
+  }
   logDragDebug('page:touchstart', `id=${p?.id}`)
   e.stopPropagation()
   const t = e.touches?.[0]
@@ -2178,6 +2269,7 @@ const onTouchHandleEnd = async () => {
 
   if (!srcId) return
   const srcPage = pages.value.find(p => p.id === srcId)
+  if (isNodeLocked(srcPage)) return
 
   if (tgtSpaceId && srcPage) {
     if (mode === 'copy') {
@@ -4041,6 +4133,8 @@ onBeforeUnmount(() => {
             :data-page-id="p.id"
             :class="[
               'page-item',
+              `depth-${Math.min(p.depth || 0, 3)}`,
+              (p.depth || 0) >= 2 ? 'is-grandchild' : '',
               activePage?.id === p.id ? 'selected' : '',
               draggingPageId === p.id ? 'dragging' : '',
               dragTargetPageId === p.id ? 'drop-target' : ''
@@ -4063,19 +4157,19 @@ onBeforeUnmount(() => {
               />
               <button
                 type="button"
-                class="drag-handle"
-                title="Arrastrar con el dedo sobre otra página o espacio"
+                :class="['drag-handle', isNodeLocked(p) ? 'is-locked' : '']"
+                :title="isNodeLocked(p) ? 'Bloqueado (mantén pulsado para abrir el candado)' : 'Arrastrar con el dedo sobre otra página o espacio'"
                 @click.stop
                 @touchstart="onTouchHandleStart($event, p)"
                 @touchmove.prevent="onTouchHandleMove($event)"
                 @touchend="onTouchHandleEnd"
                 @touchcancel="onTouchHandleEnd"
-              >⠿</button>
+              >{{ isNodeLocked(p) ? '🔒' : '⠿' }}</button>
 
               <div class="page-item-title">
                 <span v-if="p.pinned">📌 </span>
                 <span v-if="p.depth > 0" class="sub-branch">↳ </span>
-                <span v-if="p.verified" title="Verificada">✅ </span><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')">📎<span class="attach-count-circle">{{ attachmentCount(p) }}</span></span><span class="page-title-text">{{ p.title || 'Sin título' }}</span><sup v-if="subpageCountFor(p.id) > 0" class="subpage-count-sup" :title="subpageCountFor(p.id) + (subpageCountFor(p.id) === 1 ? ' subpágina' : ' subpáginas')">{{ subpageCountFor(p.id) }}</sup>
+                <span v-if="p.verified" title="Verificada">✅ </span><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')"><span class="attach-count-circle">{{ attachmentCount(p) }}</span>📎</span><sup v-if="subpageCountFor(p.id) > 0" class="subpage-count-sup" :title="subpageCountFor(p.id) + (subpageCountFor(p.id) === 1 ? ' subpágina' : ' subpáginas')">{{ subpageCountFor(p.id) }}</sup><span class="page-title-text">{{ p.title || 'Sin título' }}</span>
               </div>
 
               <button v-if="pageHasSubpages(p.id)" type="button" class="subpage-tri-btn" :title="isSubpageGroupCollapsed(p.id) ? 'Mostrar subpáginas' : 'Ocultar subpáginas'" @click.stop="toggleSubpageGroup(p.id)">{{ isSubpageGroupCollapsed(p.id) ? '▸' : '▾' }}</button>
@@ -4472,7 +4566,7 @@ onBeforeUnmount(() => {
               </thead>
               <tbody>
                 <tr v-for="p in pages" :key="p.id">
-                  <td><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')">📎<span class="attach-count-circle">{{ attachmentCount(p) }}</span></span><strong>{{ p.title }}</strong></td>
+                  <td><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')"><span class="attach-count-circle">{{ attachmentCount(p) }}</span>📎</span><strong>{{ p.title }}</strong></td>
                   <td>
                     <select v-model="p.status" @change="savePageObj(p)" class="mini-sel">
                       <option value="todo">Pendiente</option>
@@ -4537,7 +4631,7 @@ onBeforeUnmount(() => {
                   @touchend="onKanbanTouchEnd"
                   @touchcancel="onKanbanTouchEnd"
                 >⠿</button>
-                <div class="k-title" @click="onKanbanCardClick(item)"><span v-if="hasAttachments(item)" class="attach-clip-badge" :title="attachmentCount(item) + (attachmentCount(item) === 1 ? ' adjunto' : ' adjuntos')">📎<span class="attach-count-circle">{{ attachmentCount(item) }}</span></span>{{ item.title }}</div>
+                <div class="k-title" @click="onKanbanCardClick(item)"><span v-if="hasAttachments(item)" class="attach-clip-badge" :title="attachmentCount(item) + (attachmentCount(item) === 1 ? ' adjunto' : ' adjuntos')"><span class="attach-count-circle">{{ attachmentCount(item) }}</span>📎</span>{{ item.title }}</div>
               </div>
               <div class="k-foot">
                 <span class="k-dates" :style="{ color: kbCardUrgency(item).colorHex }">Inicio {{ kbCardRange(item).startLabel }} · Fin {{ kbCardRange(item).dueLabel }}</span>
@@ -4566,7 +4660,7 @@ onBeforeUnmount(() => {
                   <input type="date" :value="getDueISOForInput(p) || dateToISOInput(p.due_date)" @change="onEndDateRangeChange(p, $event.target.value)" class="mini-date" />
                 </label>
               </div>
-              <span class="cal-title"><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')">📎<span class="attach-count-circle">{{ attachmentCount(p) }}</span></span>{{ p.title }}</span>
+              <span class="cal-title"><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')"><span class="attach-count-circle">{{ attachmentCount(p) }}</span>📎</span>{{ p.title }}</span>
               <span class="pill-status">{{ statusLabel(p.status) }}</span>
             </div>
           </div>
@@ -4599,7 +4693,7 @@ onBeforeUnmount(() => {
                 @click="openPage(p)"
               >
                 <span :class="['tl-status-dot', `is-${p.status || 'todo'}`]"></span>
-                <span class="tl-fixed-title"><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')">📎<span class="attach-count-circle">{{ attachmentCount(p) }}</span></span>{{ p.title || 'Sin título' }}</span>
+                <span class="tl-fixed-title"><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')"><span class="attach-count-circle">{{ attachmentCount(p) }}</span>📎</span>{{ p.title || 'Sin título' }}</span>
               </div>
               <div v-if="!timelinePages.length" class="empty-msg">Sin elementos.</div>
             </div>
@@ -4667,7 +4761,7 @@ onBeforeUnmount(() => {
                         @pointerdown.stop.prevent="beginTimelineDrag($event, p, 'resize-left')"
                       ></span>
                       
-                      <span class="tl-event-name"><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')">📎<span class="attach-count-circle">{{ attachmentCount(p) }}</span></span>{{ p.title || 'Sin título' }}</span>
+                      <span class="tl-event-name"><span v-if="hasAttachments(p)" class="attach-clip-badge" :title="attachmentCount(p) + (attachmentCount(p) === 1 ? ' adjunto' : ' adjuntos')"><span class="attach-count-circle">{{ attachmentCount(p) }}</span>📎</span>{{ p.title || 'Sin título' }}</span>
                       <span class="tl-urgency-meta" :style="{ color: getTimelineUrgencyInfo(p).colorHex }">{{ getTimelineUrgencyInfo(p).countdownLabel }} · {{ getTimelineUrgencyInfo(p).pct }}%</span>
                       <span
                         class="tl-resize-handle tl-resize-right"
@@ -4690,12 +4784,13 @@ onBeforeUnmount(() => {
       :style="{ left: `${pageContext.x}px`, top: `${pageContext.y}px` }"
       @click.stop
     >
-      <div class="ctx-title"><span v-if="hasAttachments(pageContext?.page)" class="attach-clip-badge" :title="attachmentCount(pageContext?.page) + (attachmentCount(pageContext?.page) === 1 ? ' adjunto' : ' adjuntos')">📎<span class="attach-count-circle">{{ attachmentCount(pageContext?.page) }}</span></span>{{ pageContext.page.title }}</div>
+      <div class="ctx-title"><span v-if="hasAttachments(pageContext?.page)" class="attach-clip-badge" :title="attachmentCount(pageContext?.page) + (attachmentCount(pageContext?.page) === 1 ? ' adjunto' : ' adjuntos')"><span class="attach-count-circle">{{ attachmentCount(pageContext?.page) }}</span>📎</span>{{ pageContext.page.title }}</div>
       <button type="button" class="ctx-btn" @click="openPage(pageContext.page)">📄 Abrir página</button>
       <button type="button" class="ctx-btn" @click="createPage('todo', todayISO(), pageContext.page.id); pageContext.open = false">↳ Nueva subpágina</button>
       <button type="button" class="ctx-btn" @click="duplicateSingleInPlace(pageContext.page)">📑 Duplicar aquí</button>
+      <button type="button" class="ctx-btn" @click="toggleNodeLock(pageContext.page); pageContext.open = false">{{ isNodeLocked(pageContext.page) ? '🔓 Abrir candado (permitir mover)' : '🔒 Cerrar candado (fijar nodo)' }}</button>
       <button
-        v-if="pageContext.page.parent_id"
+        v-if="pageContext.page.parent_id && !isNodeLocked(pageContext.page)"
         type="button"
         class="ctx-btn"
         @click="movePageHierarchy(pageContext.page.id, null); pageContext.open = false"
@@ -4725,7 +4820,7 @@ onBeforeUnmount(() => {
       class="drag-ghost"
       :style="{ left: `${dragGhost.x}px`, top: `${dragGhost.y}px` }"
     >
-      ⠿ <span v-if="hasAttachments(dragGhost)" class="attach-clip-badge" :title="attachmentCount(dragGhost) + (attachmentCount(dragGhost) === 1 ? ' adjunto' : ' adjuntos')">📎<span class="attach-count-circle">{{ attachmentCount(dragGhost) }}</span></span>{{ dragGhost.title }} ({{ dragGhost.suffix || (dragSpaceMode === 'copy' ? 'Copiar' : 'Mover') }})
+      ⠿ <span v-if="hasAttachments(dragGhost)" class="attach-clip-badge" :title="attachmentCount(dragGhost) + (attachmentCount(dragGhost) === 1 ? ' adjunto' : ' adjuntos')"><span class="attach-count-circle">{{ attachmentCount(dragGhost) }}</span>📎</span>{{ dragGhost.title }} ({{ dragGhost.suffix || (dragSpaceMode === 'copy' ? 'Copiar' : 'Mover') }})
     </div>
 
     <div
@@ -4861,7 +4956,7 @@ onBeforeUnmount(() => {
         <h3>Compartir nota</h3>
         <button type="button" class="icon-btn" @click="shareModalOpen = false" title="Cerrar">✕</button>
       </div>
-      <div class="share-modal-doc"><span v-if="hasAttachments(shareTargetPage)" class="attach-clip-badge" :title="attachmentCount(shareTargetPage) + (attachmentCount(shareTargetPage) === 1 ? ' adjunto' : ' adjuntos')">📎<span class="attach-count-circle">{{ attachmentCount(shareTargetPage) }}</span></span>{{ shareTargetPage.title || 'Sin título' }}</div>
+      <div class="share-modal-doc"><span v-if="hasAttachments(shareTargetPage)" class="attach-clip-badge" :title="attachmentCount(shareTargetPage) + (attachmentCount(shareTargetPage) === 1 ? ' adjunto' : ' adjuntos')"><span class="attach-count-circle">{{ attachmentCount(shareTargetPage) }}</span>📎</span>{{ shareTargetPage.title || 'Sin título' }}</div>
 
       <div class="share-group">
         <div class="share-group-title">1. Formato (.md y/o PDF, o bien Texto plano)</div>
@@ -5539,7 +5634,8 @@ a.m-btn, .m-btn { text-decoration: none !important; }
 .attach-count-circle {
   position: relative !important;
   top: -0.18em !important;
-  margin-left: 1px !important;
+  margin-left: 0 !important;
+  margin-right: 2px !important;
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
@@ -7239,8 +7335,9 @@ button[aria-label*="Borrar" i]:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  margin-left: 4px;
-  margin-top: -6px;
+  margin-left: 0;
+  margin-right: 6px;
+  margin-top: 0;
   padding: 0 5px;
   height: 15px;
   min-width: 15px;
@@ -7264,4 +7361,68 @@ button[aria-label*="Borrar" i]:hover {
   flex: 1 1 100% !important;
 }
 
+
+/* === ESCALONADO Y COLOR POR NIVEL JERÁRQUICO (HIJO VS NIETO) === */
+.bn-root .page-item.depth-1 {
+  padding-left: 22px !important;
+  border-left: 3px solid #f97316 !important;
+}
+.bn-root .page-item.depth-1 .sub-branch {
+  color: #f97316 !important;
+}
+.bn-root .page-item.depth-1 .subpage-count-sup {
+  background: rgba(249, 115, 22, 0.18) !important;
+  color: #fdba74 !important;
+  border: 1px solid rgba(249, 115, 22, 0.5) !important;
+}
+
+.bn-root .page-item.depth-2 {
+  padding-left: 38px !important;
+  border-left: 3px solid #38bdf8 !important;
+  background: color-mix(in srgb, #38bdf8 5%, transparent);
+}
+.bn-root .page-item.depth-2 .sub-branch {
+  color: #38bdf8 !important;
+}
+.bn-root .page-item.depth-2 .subpage-count-sup {
+  background: rgba(56, 189, 248, 0.18) !important;
+  color: #7dd3fc !important;
+  border: 1px solid rgba(56, 189, 248, 0.5) !important;
+}
+
+.bn-root .page-item.depth-3 {
+  padding-left: 54px !important;
+  border-left: 3px solid #f59e0b !important;
+  background: color-mix(in srgb, #f59e0b 5%, transparent);
+}
+.bn-root .page-item.depth-3 .sub-branch {
+  color: #f59e0b !important;
+}
+.bn-root .page-item.depth-3 .subpage-count-sup {
+  background: rgba(245, 158, 11, 0.18) !important;
+  color: #fcd34d !important;
+  border: 1px solid rgba(245, 158, 11, 0.5) !important;
+}
+.bn-root .drag-handle.is-locked {
+  cursor: not-allowed !important;
+  opacity: 0.9;
+  font-size: 0.85rem;
+}
+
+/* === FONDO ACTIVO (.selected) SEGÚN COLOR DE NIVEL JERÁRQUICO === */
+.bn-root .page-item.depth-1.selected {
+  background: rgba(249, 115, 22, 0.16) !important;
+  border-color: rgba(249, 115, 22, 0.45) !important;
+  border-left: 3px solid #f97316 !important;
+}
+.bn-root .page-item.depth-2.selected {
+  background: rgba(56, 189, 248, 0.18) !important;
+  border-color: rgba(56, 189, 248, 0.45) !important;
+  border-left: 3px solid #38bdf8 !important;
+}
+.bn-root .page-item.depth-3.selected {
+  background: rgba(245, 158, 11, 0.18) !important;
+  border-color: rgba(245, 158, 11, 0.45) !important;
+  border-left: 3px solid #f59e0b !important;
+}
 </style>

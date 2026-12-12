@@ -54,6 +54,7 @@ StartDate   string   `json:"start_date"`
 DueDate     string   `json:"due_date"`
 Verified    bool     `json:"verified"`
 Pinned      bool     `json:"pinned"`
+Locked      bool     `json:"locked"`
 Tags        []string `json:"tags"`
 Attachments string   `json:"attachments_text"`
 UpdatedAt   string   `json:"updated_at"`
@@ -194,6 +195,7 @@ start_date TEXT NOT NULL DEFAULT '',
 due_date TEXT NOT NULL DEFAULT '',
 verified INTEGER NOT NULL DEFAULT 0,
 pinned INTEGER NOT NULL DEFAULT 0,
+locked INTEGER NOT NULL DEFAULT 0,
 tags TEXT NOT NULL DEFAULT '[]',
 attachments_text TEXT NOT NULL DEFAULT '',
 updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -703,7 +705,7 @@ terms[i] = strings.ReplaceAll(t, `"`, "") + "*"
 }
 ftsQuery := strings.Join(terms, " ")
 rows, err = db.Query(`
-SELECT p.id, p.space_id, p.parent_id, p.title, p.content, p.status, p.start_date, p.due_date, p.verified, p.pinned, p.tags, p.attachments_text, p.updated_at
+SELECT p.id, p.space_id, p.parent_id, p.title, p.content, p.status, p.start_date, p.due_date, p.verified, p.pinned, p.locked, p.tags, p.attachments_text, p.updated_at
 FROM pages p
 JOIN pages_fts f ON p.id = f.rowid
 WHERE pages_fts MATCH ?
@@ -711,7 +713,7 @@ ORDER BY p.pinned DESC, p.updated_at DESC
 `, ftsQuery)
 } else {
 rows, err = db.Query(`
-SELECT id, space_id, parent_id, title, content, status, start_date, due_date, verified, pinned, tags, attachments_text, updated_at
+SELECT id, space_id, parent_id, title, content, status, start_date, due_date, verified, pinned, locked, tags, attachments_text, updated_at
 FROM pages
 ORDER BY pinned DESC, updated_at DESC
 `)
@@ -726,9 +728,9 @@ pages := []Page{}
 for rows.Next() {
 var p Page
 var parentNull sql.NullInt64
-var verInt, pinInt int
+var verInt, pinInt, lockInt int
 var tagsRaw string
-if err := rows.Scan(&p.ID, &p.SpaceID, &parentNull, &p.Title, &p.Content, &p.Status, &p.StartDate, &p.DueDate, &verInt, &pinInt, &tagsRaw, &p.Attachments, &p.UpdatedAt); err != nil {
+if err := rows.Scan(&p.ID, &p.SpaceID, &parentNull, &p.Title, &p.Content, &p.Status, &p.StartDate, &p.DueDate, &verInt, &pinInt, &lockInt, &tagsRaw, &p.Attachments, &p.UpdatedAt); err != nil {
 continue
 }
 if parentNull.Valid {
@@ -737,6 +739,7 @@ p.ParentID = &val
 }
 p.Verified = verInt == 1
 p.Pinned = pinInt == 1
+p.Locked = lockInt == 1
 _ = json.Unmarshal([]byte(tagsRaw), &p.Tags)
 if p.Tags == nil {
 p.Tags = []string{}
@@ -806,8 +809,8 @@ if body.ParentID != nil && *body.ParentID > 0 {
 parentVal = *body.ParentID
 }
 
-res, err := db.Exec(`INSERT INTO pages (space_id, parent_id, title, content, status, start_date, due_date, verified, pinned, tags, attachments_text, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', CURRENT_TIMESTAMP)`,
+res, err := db.Exec(`INSERT INTO pages (space_id, parent_id, title, content, status, start_date, due_date, verified, pinned, locked, tags, attachments_text, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, '', CURRENT_TIMESTAMP)`,
 body.SpaceID, parentVal, title, body.Content, body.Status, body.StartDate, body.DueDate, string(tagsJSON))
 if err != nil {
 http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -855,6 +858,7 @@ StartDate   string `json:"start_date"`
 DueDate     string `json:"due_date"`
 Verified    bool   `json:"verified"`
 Pinned      bool   `json:"pinned"`
+Locked      *bool  `json:"locked"`
 }
 if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 http.Error(w, "Bad request", http.StatusBadRequest)
@@ -863,9 +867,10 @@ return
 
 var curSpace int64
 var curParent sql.NullInt64
+var curLocked int
 var curContent, curStatus, curStart, curDue, curAtt string
-_ = db.QueryRow("SELECT space_id, parent_id, content, status, start_date, due_date, attachments_text FROM pages WHERE id=?", id).
-Scan(&curSpace, &curParent, &curContent, &curStatus, &curStart, &curDue, &curAtt)
+_ = db.QueryRow("SELECT space_id, parent_id, content, status, start_date, due_date, locked, attachments_text FROM pages WHERE id=?", id).
+Scan(&curSpace, &curParent, &curContent, &curStatus, &curStart, &curDue, &curLocked, &curAtt)
 
 spaceID := curSpace
 movedSpace := false
@@ -918,11 +923,19 @@ pinInt := 0
 if body.Pinned {
 pinInt = 1
 }
+lockInt := curLocked
+if body.Locked != nil {
+if *body.Locked {
+lockInt = 1
+} else {
+lockInt = 0
+}
+}
 
 _, err = db.Exec(`UPDATE pages
-SET space_id=?, parent_id=?, title=?, content=?, status=?, start_date=?, due_date=?, verified=?, pinned=?, tags=?, updated_at=CURRENT_TIMESTAMP
+SET space_id=?, parent_id=?, title=?, content=?, status=?, start_date=?, due_date=?, verified=?, pinned=?, locked=?, tags=?, updated_at=CURRENT_TIMESTAMP
 WHERE id=?`,
-spaceID, parentVal, title, content, status, startDate, dueDate, verInt, pinInt, string(tagsJSON), id)
+spaceID, parentVal, title, content, status, startDate, dueDate, verInt, pinInt, lockInt, string(tagsJSON), id)
 if err != nil {
 http.Error(w, err.Error(), http.StatusInternalServerError)
 return
@@ -938,6 +951,7 @@ Status:      status,
 StartDate:   startDate,
 DueDate:     dueDate,
 Verified:    body.Verified,
+Locked:      lockInt == 1,
 Pinned:      body.Pinned,
 Tags:        tags,
 Attachments: curAtt,
